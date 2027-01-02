@@ -899,12 +899,11 @@ fn format_classic(
 fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Why> {
     let rows: Vec<&StatTextRow> = members.iter().filter_map(|m| text.get(*m)).collect();
     let first = rows.first().ok_or(Why::NoRow)?;
-    // Mods leave the text of the other sign blank on some members.
-    let key = |r: &StatTextRow| if value < 0 { r.group_neg_key.clone() } else { r.group_pos_key.clone() };
-    let same = |r: &&StatTextRow| {
-        (r.group_func, r.group_val, key(r), &r.group_str2_key) == (first.group_func, first.group_val, key(first), &first.group_str2_key)
-    };
-    if !rows.iter().all(same) {
+    // Compare the wording used by this value; a mod may omit the unused sign.
+    if rows.iter().any(|r| {
+        let same_key = if value < 0 { r.group_neg_key == first.group_neg_key } else { r.group_pos_key == first.group_pos_key };
+        !same_key || r.group_func != first.group_func || r.group_val != first.group_val || r.group_str2_key != first.group_str2_key
+    }) {
         return Err(Why::Template);
     }
     match first.group_func {
@@ -913,6 +912,9 @@ fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Wh
             format_classic(f, first.group_val, t, int(value)?, &first.group_str2_key, first.group_str2.as_ref())
         }
         Some(19) => {
+            if value < 0 && rows.iter().any(|r| r.group_neg_key != r.group_pos_key) {
+                return Err(Why::NegativeWording);
+            }
             let t = pick(&first.group_pos_key, &first.group_neg_key, first.group_pos.as_ref(), first.group_neg.as_ref(), value, false)?;
             let line = format_value(t, int(value)?).ok_or(Why::Template)?;
             with_str2(&first.group_str2_key, first.group_str2.as_ref(), line)
@@ -1452,6 +1454,58 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
             snapshot(Some(&text), &lines),
             ["+68 to Strength (Based on Character Level)", "91% Better Chance of Getting Magic Items (Based on Character Level)"]
         );
+    }
+
+    #[test]
+    fn group_keys_follow_the_displayed_sign_and_check_every_signed_member() {
+        let ids = [39, 41, 43, 45];
+        let lines = |bank: &StatText, value| {
+            stat_lines(bank, &names(), &ids.map(|id| s(id, 0, value)), true)
+        };
+        let unknown = |bank: &StatText, value, why| {
+            assert_eq!(group_line(bank, &ids, value), Err(why));
+            let got = lines(bank, value);
+            assert_eq!(got.len(), ids.len(), "{got:?}");
+        };
+        let grouped = |bank: &StatText, value, label: &str| {
+            assert_eq!(lines(bank, value), [StatLine::Text { ids: ids.to_vec(), text: label.into() }]);
+        };
+        grouped(&text(), -15, "All Resistances -15");
+        let parsed = StatText::parse(&ISC.replacen("AllRes\tAllRes", "AllRes\t", 1), &strings()).unwrap();
+        grouped(&parsed, 15, "All Resistances +15");
+        unknown(&parsed, -15, Why::Template);
+        for id in [39, 45] {
+            let mut bank = text();
+            let row = bank.rows.get_mut(&id).unwrap();
+            row.group_neg_key.clear();
+            row.group_neg = None;
+            grouped(&bank, 15, "All Resistances +15");
+            unknown(&bank, -15, Why::Template);
+            for member in ids {
+                bank.rows.get_mut(&member).unwrap().group_func = Some(29);
+            }
+            grouped(&bank, 15, "All Resistances +15");
+
+            let mut bank = text();
+            let row = bank.rows.get_mut(&id).unwrap();
+            row.group_pos_key.clear();
+            row.group_pos = None;
+            unknown(&bank, -15, Why::NegativeWording);
+            unknown(&bank, 15, Why::Template);
+            for member in ids {
+                let row = bank.rows.get_mut(&member).unwrap();
+                row.group_func = Some(29);
+                row.group_neg_key = "Penalty".into();
+                row.group_neg = Some("Penalty %d".into());
+            }
+            grouped(&bank, -15, "Penalty 15");
+        }
+        let mut bank = text();
+        bank.rows.get_mut(&45).unwrap().group_func = Some(29);
+        unknown(&bank, 15, Why::Template);
+        let mut bank = text();
+        bank.rows.get_mut(&45).unwrap().group_str2_key = "suffix".into();
+        unknown(&bank, 15, Why::Template);
     }
 
     #[test]

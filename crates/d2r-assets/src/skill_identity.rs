@@ -18,7 +18,7 @@ const MISSILE_NAME_COLUMNS: [&str; 9] =
 /// missiles.txt columns that decide a missile's behaviour.
 const MISSILE_COLUMNS: [&str; 4] = ["psrvdofunc", "pcltdofunc", "psrvhitfunc", "pclthitfunc"];
 
-static VANILLA: SkillIdentity = SkillIdentity { retail: Retail::All };
+static VANILLA: SkillIdentity = SkillIdentity { retail: Retail::All, skills_changed: false };
 
 #[derive(Debug)]
 enum Retail {
@@ -31,12 +31,13 @@ enum Retail {
 #[derive(Debug)]
 pub struct SkillIdentity {
     retail: Retail,
+    pub(crate) skills_changed: bool,
 }
 
 impl SkillIdentity {
     /// Every id is retail (no overlay mounted).
     pub fn vanilla() -> Self {
-        Self { retail: Retail::All }
+        Self { retail: Retail::All, skills_changed: false }
     }
 
     pub(crate) fn vanilla_ref() -> &'static Self {
@@ -45,7 +46,7 @@ impl SkillIdentity {
 
     /// No id is retail (the tables could not be compared).
     pub fn none_retail() -> Self {
-        Self { retail: Retail::None }
+        Self { retail: Retail::None, skills_changed: true }
     }
 
     /// Compares the active tables with the installed ones of `gf`; every id is retail while no overlay is mounted.
@@ -75,7 +76,7 @@ impl SkillIdentity {
                     }
                 })
         });
-        Self { retail: Retail::Ids(ids.map(|(id, _)| id).collect()) }
+        Self { retail: Retail::Ids(ids.map(|(id, _)| id).collect()), skills_changed: active_skills != base_skills }
     }
 
     /// Whether skill `id` is the installed game's skill.
@@ -205,6 +206,16 @@ mod tests {
         let same = compare(&base_skills(), &base_missiles());
         assert!([0, 36, 54].iter().all(|&id| same.is_retail(id)));
         assert!(!same.is_retail(7), "an id with no row is not retail");
+    }
+
+    #[test]
+    fn table_override_and_row_identity_are_distinct() {
+        let mut active = base_skills();
+        active[1].push('7'); // calc1, outside the identity columns
+        let changed = compare(&active, &base_missiles());
+        assert!(changed.skills_changed && changed.is_retail(36));
+        let missile_only = compare(&base_skills(), &[missile("firebolt", "9", "2", "3", "4")]);
+        assert!(!missile_only.skills_changed && !missile_only.is_retail(36));
     }
 
     #[test]

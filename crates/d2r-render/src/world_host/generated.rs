@@ -1701,27 +1701,41 @@ fn shared_compute(root: &Path) -> Arc<LazyCompute> {
     current.insert(Arc::new(LazyCompute::start(root))).clone()
 }
 
+/// Preserve the non-prewarmed frontend route without running device setup on the caller.
+pub(super) fn separate_compute(root: &Path) -> Result<Arc<dyn TerrainCompute>, String> {
+    Ok(LazyCompute::start(root).get("frontend without prewarm")?.clone())
+}
+
 impl LazyCompute {
     fn start(root: &Path) -> Self {
-        let r0 = root.to_path_buf();
-        let root = r0.clone();
+        let started = Instant::now();
+        let root_for_identity = root.to_path_buf();
+        let root = root_for_identity.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let job = std::thread::Builder::new()
             .name("terrain-compute-setup".into())
             .spawn(move || {
-                #[cfg(feature = "compute-setup-faults")]
+                #[cfg(all(feature = "compute-setup-faults", debug_assertions))]
                 setup_fault();
                 let t = Instant::now();
                 let r = GpuTerrainCompute::new(&root).map_err(|e| e.to_string());
                 lap("terrain compute ready on its thread (device, lift, pipeline)");
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 eprintln!("906 terrain compute setup (thread): {ms:.0} ms");
-                let _ = tx.send((r, ms));
+                if started.elapsed() > COMPUTE_SETUP_LIMIT {
+                    let _ = tx.send(setup_timeout(COMPUTE_SETUP_LIMIT));
+                } else {
+                    let _ = tx.send((r, ms));
+                }
             })
             .map(|_| rx)
-            .map_err(|e| eprintln!("906 terrain compute setup thread not started ({e}); set up at the first dispatch"))
+            .map_err(|e| eprintln!("906 terrain compute setup thread not started ({e})"))
             .ok();
-        Self { root: r0, started: Instant::now(), job: Mutex::new(job), cell: OnceLock::new(), joined: Mutex::new(None) }
+        Self { root: root_for_identity, started, job: Mutex::new(job), cell: OnceLock::new(), joined: Mutex::new(None) }
+    }
+    /// Still being set up, or set up and working.
+    fn usable(&self, root: &Path) -> bool {
+        self.root == root && self.cell.get().is_none_or(|c| c.as_ref().is_ok_and(|c| c.healthy()))
     }
     /// Still being set up, or set up and working.
     fn usable(&self, root: &Path) -> bool {
@@ -1732,20 +1746,9 @@ impl LazyCompute {
             .get_or_init(|| {
                 let w = Instant::now();
                 let job = self.job.lock().ok().and_then(|mut j| j.take());
-                let (r, mut setup_ms) = match job {
-                    Some(j) => setup_result(&j, COMPUTE_SETUP_LIMIT),
+                let (r, setup_ms) = match job {
+                    Some(j) => setup_result(&j, self.started, COMPUTE_SETUP_LIMIT),
                     None => (Err("terrain compute setup thread not started".into()), 0.0),
-                };
-                let r = match r {
-                    Ok(c) => Ok(c),
-                    // Never refuse over the thread: one more try here, as before W1c.
-                    Err(e) if e.contains("not started") => {
-                        let t = Instant::now();
-                        let r = GpuTerrainCompute::new(&self.root).map_err(|e| e.to_string());
-                        setup_ms = t.elapsed().as_secs_f64() * 1e3;
-                        r
-                    }
-                    Err(e) => Err(e),
                 };
                 let waited = w.elapsed().as_secs_f64() * 1e3;
                 let at = self.started.elapsed().as_secs_f64() * 1e3;
@@ -1762,15 +1765,18 @@ impl LazyCompute {
         self.get("producer start (D2R_LAZY_COMPUTE=0)")
     }
 }
-fn setup_result<T>(job: &mpsc::Receiver<(Result<T, String>, f64)>, limit: Duration) -> (Result<T, String>, f64) {
+fn setup_timeout<T>(limit: Duration) -> (Result<T, String>, f64) {
+    (Err(format!("the graphics setup for the terrain did not finish within {} s", limit.as_secs_f64())), limit.as_secs_f64() * 1e3)
+}
+fn setup_result<T>(job: &mpsc::Receiver<(Result<T, String>, f64)>, started: Instant, limit: Duration) -> (Result<T, String>, f64) {
     use mpsc::RecvTimeoutError::{Disconnected, Timeout};
-    job.recv_timeout(limit).unwrap_or_else(|e| match e {
-        Timeout => (Err(format!("the graphics setup for the terrain did not finish within {} s", limit.as_secs())), limit.as_secs_f64() * 1e3),
+    job.recv_timeout(limit.saturating_sub(started.elapsed())).unwrap_or_else(|e| match e {
+        Timeout => setup_timeout(limit),
         Disconnected => (Err("terrain compute setup panicked".into()), 0.0),
     })
 }
 /// `D2R_COMPUTE_SETUP_FAULT=N`: the first N setups never finish.
-#[cfg(feature = "compute-setup-faults")]
+#[cfg(all(feature = "compute-setup-faults", debug_assertions))]
 fn setup_fault() {
     static SETUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = SETUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2244,11 +2250,23 @@ mod tests {
     #[test]
     fn terrain_setup_that_hangs_or_panics_ends_as_an_error() {
         let (tx, rx) = mpsc::sync_channel::<(Result<u8, String>, f64)>(1);
-        assert!(setup_result(&rx, Duration::from_millis(20)).0.unwrap_err().contains("did not finish"));
+        assert!(setup_result(&rx, Instant::now(), Duration::from_millis(20)).0.unwrap_err().contains("did not finish"));
         tx.send((Ok(7), 1.)).unwrap();
-        assert_eq!(setup_result(&rx, Duration::from_millis(20)).0, Ok(7));
+        assert_eq!(setup_result(&rx, Instant::now(), Duration::from_millis(20)).0, Ok(7));
         drop(tx);
-        assert!(setup_result(&rx, Duration::from_secs(60)).0.unwrap_err().contains("panicked"));
+        assert!(setup_result(&rx, Instant::now(), Duration::from_secs(60)).0.unwrap_err().contains("panicked"));
+    }
+
+    #[test]
+    fn prewarm_uses_the_same_deadline_as_first_dispatch() {
+        let (tx, rx) = mpsc::sync_channel::<(Result<u8, String>, f64)>(1);
+        let limit = Duration::from_secs(5);
+        let now = Instant::now();
+        let started = now - limit;
+        assert!(setup_result(&rx, started, limit).0.unwrap_err().contains("did not finish"));
+        assert!(now.elapsed() < limit);
+        tx.send((Ok(7), 1.)).unwrap();
+        assert_eq!(setup_result(&rx, started, limit).0, Ok(7));
     }
 
     #[test]
@@ -2257,6 +2275,9 @@ mod tests {
             root: "a".into(), started: Instant::now(), job: Mutex::new(None),
             cell: cell.map_or_else(OnceLock::new, OnceLock::from), joined: Mutex::new(None),
         };
+        let failed = compute(None);
+        assert!(failed.get("no worker").err().unwrap().contains("not started"));
+        assert!(!failed.usable(Path::new("a")));
         assert!(compute(None).usable(Path::new("a")));
         assert!(!compute(None).usable(Path::new("b")));
         assert!(!compute(Some(Err("no device".into()))).usable(Path::new("a")));

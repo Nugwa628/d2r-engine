@@ -72,6 +72,11 @@ pub fn register_avatar(source: &mut dyn d2r_assets::source::AssetSource, states:
     // (skill 2, plrmode TH) is no Sorceress skills.txt row either, so its clip of the held family registers here too.
     let throw = mode_rows(states, plrmode, THROW_MODE, &present, &mut notes);
     let mut clips: Vec<String> = rows.values().chain(throw.values()).map(|(_, c)| c.clone()).collect();
+    if let Some((_, names)) = unarmed_a1(states, plrmode) {
+        for name in names {
+            if !clips.contains(&name) && present(&name) { clips.push(name); }
+        }
+    }
     clips.sort();
     clips.dedup();
     notes.push(format!("attack Attack (A1) clips: {:?}", rows.iter().map(|(f, (_, c))| format!("{f} {c}")).collect::<Vec<_>>()));
@@ -83,6 +88,21 @@ pub fn register_avatar(source: &mut dyn d2r_assets::source::AssetSource, states:
         *g = throw;
     }
     (clips, notes)
+}
+
+/// Ordered unarmed Attack candidates. Keep the unique generic state requirement.
+pub(crate) fn unarmed_a1(states: &Value, modes: &[BTreeMap<String, String>]) -> Option<(String, Vec<String>)> {
+    let id = modes.iter().position(|row| row.get("Code").is_some_and(|c| c.trim() == ATTACK_MODE))?;
+    let mut rows = states["states"].as_array()?.iter().filter(|s| {
+        s["modeId"].as_u64() == Some(id as u64) && s["skillIndex"].as_i64().is_none_or(|i| i < 0)
+            && s["stepIndex"].as_u64().unwrap_or(0) == 0
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() { return None; }
+    let label = row["_name"].as_str().filter(|n| !n.is_empty()).or_else(|| row["name"].as_str()).unwrap_or_default();
+    let clips: Vec<_> = row["animationBindings"]["hth"].as_array()?.iter().filter_map(Value::as_str)
+        .filter(|s| !s.trim().is_empty()).map(str::to_owned).collect();
+    (!clips.is_empty()).then(|| (label.to_owned(), clips))
 }
 
 /// The A1 rows of every weapon family whose clip `present` accepts (a missing family clip takes the hth row).
@@ -97,6 +117,16 @@ pub fn mode_rows(states: &Value, plrmode: &[BTreeMap<String, String>], mode: &st
     let hth = crate::locomotion::family_clip(states, plrmode, mode, "hth").ok().filter(|(_, c, _)| present(c));
     for class in WeaponClass::ALL {
         let family = class.token();
+        if mode == ATTACK_MODE && family == "hth" {
+            if let Some((label, names)) = unarmed_a1(states, plrmode)
+                && let Some(clip) = names.into_iter().find(|c| present(c))
+            {
+                rows.insert(family.to_owned(), (label, clip));
+            } else {
+                notes.push("attack hth A1 WITHHELD".into());
+            }
+            continue;
+        }
         match crate::locomotion::family_clip(states, plrmode, mode, family) {
             Ok((label, clip, fallback)) if present(&clip) => {
                 if fallback {
@@ -581,7 +611,6 @@ impl ModeTables {
         let note = fallback_note(mode, family, fallback, hth);
         rate_timing(record.frames, event, record.speed, rate_pct, format!("AnimData {cof}{note} {} frames speed {}", record.frames, record.speed))
     }
-
     /// Server-law sequence timing (Warlock weapon rows step A1 at the full rate); `D2R_SEQ_SKILLS=0` turns it off.
     pub fn sequence_timing(&self, class: u8, skill: u32, family: &str, rates: AttackRates) -> Option<SpellTiming> {
         if std::env::var("D2R_SEQ_SKILLS").is_ok_and(|v| v.trim() == "0") {

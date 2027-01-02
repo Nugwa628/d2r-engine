@@ -52,6 +52,8 @@ pub trait WorldFrameHost {
     fn set_focus(&mut self, xz: [f32; 2]);
     /// Local actor in act HD, or no current placement.
     fn set_local_hero(&mut self, _hero: Option<LocalHero>) {}
+    /// The confirmed local placement jumped. Do not join the old and new particle poses.
+    fn break_local_particle_trails(&mut self) {}
     /// The HUD assignment accompanying this draw input, including during open-thread priming.
     fn set_assigned_local_hero(&mut self, hero: Option<LocalHero>, _owner: Option<(u32, u64)>) {
         self.set_local_hero(hero);

@@ -176,6 +176,11 @@ impl ShowItemsKeys {
         }
     }
 
+    /// Restore a held key without changing any presses queued for this frame.
+    pub fn restore_held_key(&mut self, vk: u16) {
+        self.down.insert(vk);
+    }
+
     /// A mouse button event (3 middle, 4 back, 5 forward); a repeat of a held button is no new press.
     pub fn mouse(&mut self, button: u8, down: bool) {
         if !down {
@@ -222,19 +227,19 @@ impl ShowItemsKeys {
             match input {
                 Input::Key(vk) => {
                     held |= self.down.contains(&vk);
-                    presses = presses.saturating_add(self.press_counts.get(&vk).copied().unwrap_or(0));
+                    presses = presses.saturating_add(self.press_counts.remove(&vk).unwrap_or(0));
                 }
                 Input::ShiftKey(vk) => {
                     held |= self.down.contains(&vk) && shift && !ctrl;
-                    presses = presses.saturating_add(self.shift_press_counts.get(&vk).copied().unwrap_or(0));
+                    presses = presses.saturating_add(self.shift_press_counts.remove(&vk).unwrap_or(0));
                 }
                 Input::CtrlKey(vk) => {
                     held |= self.down.contains(&vk) && ctrl && !shift;
-                    presses = presses.saturating_add(self.ctrl_press_counts.get(&vk).copied().unwrap_or(0));
+                    presses = presses.saturating_add(self.ctrl_press_counts.remove(&vk).unwrap_or(0));
                 }
                 Input::Mouse(b) => {
                     held |= self.mouse_down.contains(&b);
-                    presses = presses.saturating_add(self.mouse_press_counts.get(&b).copied().unwrap_or(0));
+                    presses = presses.saturating_add(self.mouse_press_counts.remove(&b).unwrap_or(0));
                 }
                 _ => {}
             }
@@ -689,6 +694,166 @@ mod tests {
         for m in ["inGameTargetPadding", "inGameBackgroundColor", "inGameShowItemsSelectedBackgroundColor"] {
             assert!(notes.iter().any(|n| n.contains(m)), "{m}");
         }
+    }
+
+    #[test]
+    fn restored_key_holds_without_a_press_in_any_label_mode() {
+        let duplicate = [Some(Input::Key(0x41)); 2];
+        for mode in [LabelMode::Hold, LabelMode::Timed, LabelMode::Toggle] {
+            for (vk, bound) in [(0x12, SHOW_ITEMS_DEFAULT), (0x41, duplicate)] {
+                let mut keys = ShowItemsKeys::default();
+                let mut labels = ShowItems::new(mode);
+                keys.key(vk, true);
+                keys.clear(); // Focus was lost before the press reached a frame.
+                keys.restore_held_key(vk);
+                keys.restore_held_key(vk);
+                keys.key(vk, true); // A further down while held is not a new edge.
+                let (held, pressed) = keys.take_for_mode(bound, mode);
+                assert_eq!((held, pressed), (true, false));
+                assert_eq!(labels.update_timed(held, pressed, 0., 4.), mode != LabelMode::Toggle);
+                keys.key(vk, false);
+                let (held, pressed) = keys.take_for_mode(bound, mode);
+                assert_eq!((held, pressed), (false, false));
+                assert!(!labels.update_timed(held, pressed, 0.25, 4.));
+
+                keys.restore_held_key(vk);
+                keys.key(vk, false); // Released before the first restored draw.
+                assert_eq!(keys.take_for_mode(bound, mode), (false, false));
+                keys.key(vk, true);
+                keys.key(vk, false);
+                assert_eq!(keys.take_for_mode(bound, mode), (false, true));
+                assert_eq!(keys.take_for_mode(bound, mode), (false, false));
+            }
+        }
+    }
+
+    #[test]
+    fn restored_key_preserves_the_existing_toggle_and_timer_deadline() {
+        for mode in [LabelMode::Toggle, LabelMode::Timed] {
+            let mut keys = ShowItemsKeys::default();
+            let mut labels = ShowItems::new(mode);
+            let mut frame = |keys: &mut ShowItemsKeys, dt| {
+                let (held, pressed) = keys.take_for_mode(SHOW_ITEMS_DEFAULT, mode);
+                labels.update_timed(held, pressed, dt, 4.)
+            };
+            keys.key(0x12, true);
+            assert!(frame(&mut keys, 0.));
+            keys.clear();
+            assert!(frame(&mut keys, 1.));
+            keys.restore_held_key(0x12);
+            assert!(frame(&mut keys, 1.));
+            keys.key(0x12, false);
+            assert!(frame(&mut keys, 1.));
+            assert_eq!(frame(&mut keys, 1.), mode == LabelMode::Toggle);
+        }
+    }
+
+    #[test]
+    fn restored_key_preserves_pending_keyboard_and_mouse_counts() {
+        let mut keys = ShowItemsKeys::default();
+        for vk in [0x12, 0x41] {
+            keys.key(vk, true);
+            keys.key(vk, false);
+        }
+        keys.mouse(4, true);
+        keys.mouse(4, false);
+        keys.restore_held_key(0x12);
+        // Inspect the same pending frame under different bindings. Parity alone
+        // cannot distinguish two retained taps from both counts being erased.
+        let alt = Some(Input::Key(0x12));
+        let other = Some(Input::Key(0x41));
+        let mouse = Some(Input::Mouse(4));
+        for (bound, expected) in [
+            ([alt, alt], (true, 1)),
+            ([mouse, mouse], (false, 1)),
+            ([alt, other], (true, 2)),
+            ([alt, mouse], (true, 2)),
+        ] {
+            let mut snapshot = keys.clone();
+            assert_eq!(snapshot.take_counts(bound), expected);
+            assert_eq!(snapshot.take_counts(bound), (expected.0, 0));
+        }
+        assert_eq!(keys.resync_keys(|_| Some(false)), vec![0x12]);
+        assert_eq!(keys.take_for_mode([alt, alt], LabelMode::Toggle), (false, true));
+        keys.restore_held_key(0x12);
+        keys.mouse(4, true);
+        keys.clear();
+        assert_eq!(keys.take_for_mode(SHOW_ITEMS_DEFAULT, LabelMode::Timed), (false, false));
+    }
+
+    #[test]
+    fn keyboard_label_visibility_is_independent_of_frame_grouping() {
+        let visible = |mode, groups: &[usize]| {
+            let mut keys = ShowItemsKeys::default();
+            let mut labels = ShowItems::new(mode);
+            let mut shown = false;
+            for &taps in groups {
+                for _ in 0..taps {
+                    keys.key(0x12, true);
+                    keys.key(0x12, true); // repeat
+                    keys.key(0x12, false);
+                }
+                let (held, pressed) = keys.take_for_mode(SHOW_ITEMS_DEFAULT, labels.mode);
+                shown = labels.update_timed(held, pressed, 0.016, 10.0);
+            }
+            shown
+        };
+        assert!(!visible(LabelMode::Hold, &[2]));
+        assert!(visible(LabelMode::Timed, &[2]));
+        assert!(visible(LabelMode::Toggle, &[1]));
+        assert!(!visible(LabelMode::Toggle, &[2]));
+        assert!(!visible(LabelMode::Toggle, &[1, 1]));
+        assert!(visible(LabelMode::Toggle, &[3]));
+    }
+
+    #[test]
+    fn show_items_toggle_counts_a_key_once_even_in_both_slots() {
+        use crate::bindings::game_keys::{KeyFile, Record};
+        let bindings = |second: u16| {
+            let mut keys = GameKeys::defaults();
+            keys.apply_key_file(&KeyFile {
+                header: 0x25,
+                records: vec![
+                    Record { command: SHOW_ITEMS_COMMAND, code: 0x41, slot: 1 },
+                    Record { command: SHOW_ITEMS_COMMAND, code: second, slot: 0 },
+                ],
+            });
+            show_items_keys(&keys)
+        };
+        let mut keys = ShowItemsKeys::default();
+        for key in [0x41, 0x42] {
+            keys.key(key, true);
+            keys.key(key, false);
+        }
+        assert_eq!(keys.take_for_mode(bindings(0x42), LabelMode::Toggle), (false, false));
+        let duplicate = bindings(0x41);
+        keys.key(0x41, true);
+        keys.clear();
+        assert_eq!(keys.take_for_mode(duplicate, LabelMode::Toggle), (false, false));
+        keys.key(0x41, true);
+        let mut labels = ShowItems::new(LabelMode::Toggle);
+        let (held, pressed) = keys.take_for_mode(duplicate, labels.mode);
+        assert!(held);
+        assert!(labels.update_timed(held, pressed, 0.016, 10.0), "one physical press toggles once");
+        assert_eq!(keys.take_for_mode(duplicate, labels.mode), (true, false));
+    }
+
+    #[test]
+    fn duplicate_mouse_slots_count_each_tap_once() {
+        let mut keys = ShowItemsKeys::default();
+        let both = [Some(Input::Mouse(4)); 2];
+        for taps in 1..=3 {
+            for _ in 0..taps {
+                keys.mouse(4, true);
+                keys.mouse(4, false);
+            }
+            assert_eq!(keys.take_for_mode(both, LabelMode::Toggle), (false, taps % 2 == 1));
+        }
+        // A keyboard code and mouse button with the same number remain separate inputs.
+        keys.key(4, true);
+        keys.mouse(4, true);
+        let mixed = [Some(Input::Key(4)), Some(Input::Mouse(4))];
+        assert_eq!(keys.take_for_mode(mixed, LabelMode::Toggle), (true, false));
     }
 
     #[test]

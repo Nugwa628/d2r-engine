@@ -282,7 +282,7 @@ mod passes {
             world[5] = 1.;
             world[10] = 1.;
             world[15] = 1.;
-            CasterRule { entity: String::new(), source: String::new(), part: String::new(), shadow_mask: mask, light_mask: None, cull, world, proxy: None }
+            CasterRule { entity: String::new(), source: String::new(), part: String::new(), shadow_mask: mask, light_mask: None, ghost_roof: false, cull, world, proxy: None }
         }
 
         /// The gate admits slice-0 placements (shadowMask bit 0) of raw24 draws with the 895 variant rule.

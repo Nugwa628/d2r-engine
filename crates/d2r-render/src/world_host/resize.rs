@@ -113,6 +113,20 @@ impl ResizeState {
         }
     }
 
+    pub(super) fn request_with_candidate<T>(
+        &mut self,
+        request: ResizeRequest,
+        candidate: &mut Option<T>,
+        still_ready: impl FnOnce(&Self, &T) -> bool,
+    ) {
+        if candidate.as_ref().is_some_and(|ready| !still_ready(self, ready)) {
+            *candidate = None;
+            // Lazy foliage can invalidate a delivery without changing the request.
+            self.delivered = None;
+        }
+        self.request(Some(request));
+    }
+
     fn accepts(&self, request: ResizeRequest) -> bool {
         self.desired == Some(request) && self.delivered != Some(request)
     }
@@ -135,6 +149,15 @@ impl ResizeState {
 impl Drop for ResizeState {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+#[cfg(feature = "map-scene")]
+fn same_foliage<T>(current: Option<&Arc<T>>, prepared: Option<&Arc<T>>) -> bool {
+    match (current, prepared) {
+        (Some(current), Some(prepared)) => Arc::ptr_eq(current, prepared),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -329,11 +352,7 @@ impl Scene {
             return false;
         }
         #[cfg(feature = "map-scene")]
-        return match (&self.foliage_shared, &ready.foliage) {
-            (Some(current), Some((prepared, _))) => Arc::ptr_eq(current, prepared),
-            (None, None) => true,
-            _ => false,
-        };
+        return same_foliage(self.foliage_shared.as_ref(), ready.foliage.as_ref().map(|(shared, _)| shared));
         #[cfg(not(feature = "map-scene"))]
         true
     }
@@ -458,6 +477,46 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "map-scene")]
+    #[test]
+    fn live_resize_rearms_once_when_foliage_arrives_while_parked() {
+        let request = ResizeRequest {
+            generation: 1,
+            output: [1920, 1080],
+            resolution_scale: 100,
+            sr: None,
+            aa: AaMode::Off,
+            ao: AoQuality::Off,
+        };
+        let mut state = ResizeState::default();
+        state.request(Some(request));
+        state.delivered = Some(request);
+        // The outer option is the parked candidate, the inner one its prepared foliage.
+        let mut parked: Option<Option<Arc<()>>> = Some(None);
+        for _ in 0..3 {
+            state.request_with_candidate(request, &mut parked, |_, prepared| same_foliage(None, prepared.as_ref()));
+            assert!(parked.is_some() && !state.accepts(request) && !state.busy());
+        }
+
+        let shared = Arc::new(());
+        let valid = |_: &ResizeState, prepared: &Option<Arc<()>>| same_foliage(Some(&shared), prepared.as_ref());
+        state.request_with_candidate(request, &mut parked, valid);
+        assert!(parked.is_none());
+        assert!(state.accepts(request) && state.busy());
+
+        state.delivered = Some(request);
+        parked = Some(Some(shared.clone()));
+        state.request_with_candidate(request, &mut parked, valid);
+        assert!(parked.is_some() && !state.accepts(request) && !state.busy());
+
+        let next = ResizeRequest { generation: 2, resolution_scale: 75, ..request };
+        parked = None; // The host drops the old candidate on a changed want.
+        state.request_with_candidate(next, &mut parked, valid);
+        assert!(!state.accepts(request) && state.accepts(next));
+        state.request(None);
+        assert!(!state.accepts(next) && !state.busy());
+    }
 
     #[test]
     fn live_resize_only_delivers_the_latest_wanted_generation_once() {

@@ -407,6 +407,8 @@ fn generic_action(states: &Value, plrmode: &[BTreeMap<String, String>], retail: 
 /// The action clips of one look: generic plrmode codes and the class's skills, each (state label, clip).
 #[derive(Clone, Debug, Default)]
 pub struct Actions {
+    /// Unarmed A1 in binding order, independent of sorted preload order.
+    pub unarmed_a1: Vec<String>,
     pub modes: BTreeMap<String, (String, String)>,
     pub skills: BTreeMap<u32, (String, String)>,
     pub notes: Vec<String>,
@@ -428,6 +430,7 @@ impl Actions {
     /// Every clip the actions name (sorted, unique).
     pub fn clips(&self) -> Vec<String> {
         let mut v: Vec<String> = self.modes.values().chain(self.skills.values()).chain(self.steps.values().flatten()).map(|(_, c)| c.clone()).collect();
+        v.extend(self.unarmed_a1.iter().cloned());
         v.sort();
         v.dedup();
         v
@@ -436,12 +439,19 @@ impl Actions {
     /// Drops every action that plays `clip` (a clip the install lacks); true when one was dropped.
     pub fn drop_clip(&mut self, clip: &str) -> bool {
         let before = self.modes.len() + self.skills.len();
+        let n = self.unarmed_a1.len();
+        self.unarmed_a1.retain(|name| name != clip);
+        if let Some(next) = self.unarmed_a1.first() {
+            if let Some((_, current)) = self.modes.get_mut("A1") {
+                current.clone_from(next);
+            }
+        }
         self.modes.retain(|_, (_, c)| c != clip);
         self.skills.retain(|_, (_, c)| c != clip);
         self.steps.retain(|_, steps| steps.iter().all(|(_, c)| c != clip));
-        let dropped = before != self.modes.len() + self.skills.len();
+        let dropped = n != self.unarmed_a1.len() || before != self.modes.len() + self.skills.len();
         if dropped {
-            self.notes.push(format!("{clip}: bound but not installed, its actions WITHHELD"));
+            self.notes.push(format!("{clip}: bound but not installed, removed from actions"));
         }
         dropped
     }
@@ -475,6 +485,15 @@ fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Ski
         ..Default::default()
     };
     for m in ACTION_MODES {
+        if m == "A1" && family == "hth" {
+            if let Some((label, clips)) = crate::attack::unarmed_a1(states, plrmode) {
+                out.modes.insert(m.to_owned(), (label, clips[0].clone()));
+                out.unarmed_a1 = clips;
+            } else {
+                out.notes.push("mode A1 withheld (missing or ambiguous unarmed binding)".into());
+            }
+            continue;
+        }
         match mode_action(states, plrmode, m, family) {
             Ok((label, clip, fallback)) => {
                 if fallback {
@@ -495,6 +514,9 @@ fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Ski
         let Some(mode) = skills.mode_of.get(&id).filter(|_| seen.insert(id)) else { continue };
         let row = row_of(id);
         let retail = row == RowIdentity::Retail;
+        if let Some(steps) = skill_steps(&own_states(states, plrmode, id, row, mode), family) {
+            out.steps.insert(id, steps);
+        }
         // A sequence whose own state is not usable plays its `seqtrans` mode.
         let (mut played, mut resolved) = (mode.as_str(), skill_action_of(states, plrmode, id, row, mode, family));
         if let (Err(_), Some(next)) = (&resolved, skills.sequence_mode.get(&id)) {
@@ -522,9 +544,7 @@ fn actions_of(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Ski
             }
             Err(e) => out.notes.push(format!("skill {id} withheld ({e})")),
         }
-        if let Some(steps) = skill_steps(&own_states(states, plrmode, id, row, mode), family) {
-            out.steps.insert(id, steps);
-        }
+
     }
     out
 }

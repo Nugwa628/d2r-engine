@@ -177,6 +177,7 @@ fn poll_until_survives_single_standby_pause_exceeding_limit() {
     let res = poll_until_with(
         "standby object",
         RETIRE_LIMIT,
+        MAX_STEP_CREDIT,
         |_, waited| {
             calls += 1;
             seen_waited.push(waited);
@@ -195,6 +196,7 @@ fn poll_until_still_times_out_on_continuous_active_hang() {
     let err = poll_until_with(
         "hung object",
         RETIRE_LIMIT,
+        MAX_STEP_CREDIT,
         |_, _| {
             calls += 1;
             Ok(false)
@@ -204,4 +206,22 @@ fn poll_until_still_times_out_on_continuous_active_hang() {
     .unwrap_err();
     assert_eq!(calls, 120);
     assert!(err.contains("hung object not finished after 60000 ms"), "{err}");
+}
+
+#[test]
+fn ordinary_retirement_counts_slow_steps_in_full() {
+    let mut calls = 0;
+    let err = poll_until_with(
+        "queue",
+        RETIRE_LIMIT,
+        Duration::MAX,
+        |_, _| {
+            calls += 1;
+            Ok(false)
+        },
+        || Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert_eq!(calls, 12);
+    assert!(err.contains("queue not finished after 60000 ms"), "{err}");
 }

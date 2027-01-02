@@ -946,9 +946,34 @@ pub const MODEL_ROOTS: [&str; 3] = ["artifacts/blood-moor-map-worker/source", "a
 /// Hair material technique (cull NONE).
 pub const HAIR_TECHNIQUE: &str = "HairMaterial";
 
+fn ghost_roof(draw: &serde_json::Value) -> bool {
+    draw["fadeTarget"].as_str().is_some_and(|target| !target.is_empty())
+        && draw.get("wallTransparency").is_none_or(|wall| wall.as_bool() == Some(false))
+}
+
+#[test]
+fn ghost_roof_requires_a_target_without_wall_transparency() {
+    use serde_json::json;
+    assert!(ghost_roof(&json!({"fadeTarget": "roof"})));
+    assert!(ghost_roof(&json!({"fadeTarget": "roof", "wallTransparency": false})));
+    for other in [
+        json!({}),
+        json!({"fadeTarget": ""}),
+        json!({"fadeTarget": 1}),
+        json!({"wallTransparency": true}),
+        json!({"fadeTarget": "roof", "wallTransparency": true}),
+        json!({"fadeTarget": "roof", "wallTransparency": "false"}),
+    ] {
+        assert!(!ghost_roof(&other));
+    }
+}
+
 /// Caster rule of one packet model (packet order).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CasterRule {
+    /// A generated roof can contribute cutouts to the same fade group as its solid parts.
+    /// This tag does not change caster selection.
+    pub ghost_roof: bool,
     pub entity: String,
     pub source: String,
     pub part: String,
@@ -1282,7 +1307,7 @@ impl CasterGate {
                 draws += 1;
                 none += (cull == CasterCull::None) as usize;
                 let world: M4 = std::array::from_fn(|k| p.world[k / 4][k % 4] as f32);
-                rules.push(CasterRule { entity: p.entity, source: p.source, part: p.part, shadow_mask, light_mask: None, cull, world, proxy: None });
+                rules.push(CasterRule { entity: p.entity, source: p.source, part: p.part, shadow_mask, light_mask: None, ghost_roof: false, cull, world, proxy: None });
             }
             windows.insert(key.to_owned(), rules);
         }
@@ -1432,7 +1457,7 @@ impl CasterGate {
                 *w = d["world"][k / 4][k % 4].as_f64().ok_or_else(|| bad(format!("{window}: draw {i} world")))? as f32;
             }
             let proxy = self.proxy_for(root, &source, &mut stats)?;
-            rules.push(CasterRule { entity, source, part, shadow_mask, light_mask, cull, world, proxy });
+            rules.push(CasterRule { entity, source, part, shadow_mask, light_mask, ghost_roof: ghost_roof(d), cull, world, proxy });
         }
         stats.draws = rules.len();
         self.generated.write().map_err(|_| bad("caster rules lock"))?.insert(window.to_owned(), rules);

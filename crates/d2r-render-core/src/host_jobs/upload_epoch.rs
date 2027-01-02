@@ -15,13 +15,22 @@ const MAX_STEP_CREDIT: Duration = Duration::from_secs(2);
 /// Calls `step` (which waits at most the given time and polls the device) until it returns `Ok(true)`. A line after
 /// 2 s and then every 5 s; `Err` on the step's own error (a lost device) or after `limit`.
 pub fn poll_until(what: &str, limit: Duration, mut step: impl FnMut(Duration) -> Result<bool, String>) -> Result<(), String> {
-    poll_until_with_waited(what, limit, |s, _| step(s))
+    poll_until_clocked(what, limit, Duration::MAX, |s, _| step(s))
 }
 
 /// Like [`poll_until`], also passing the accumulated active (suspend-capped) wait duration to `step`.
 pub fn poll_until_with_waited(what: &str, limit: Duration, step: impl FnMut(Duration, Duration) -> Result<bool, String>) -> Result<(), String> {
+    poll_until_clocked(what, limit, MAX_STEP_CREDIT, step)
+}
+
+fn poll_until_clocked(
+    what: &str,
+    limit: Duration,
+    max_credit: Duration,
+    step: impl FnMut(Duration, Duration) -> Result<bool, String>,
+) -> Result<(), String> {
     let mut last = Instant::now();
-    poll_until_with(what, limit, step, || {
+    poll_until_with(what, limit, max_credit, step, || {
         let now = Instant::now();
         let dt = now.saturating_duration_since(last);
         last = now;
@@ -32,6 +41,7 @@ pub fn poll_until_with_waited(what: &str, limit: Duration, step: impl FnMut(Dura
 fn poll_until_with(
     what: &str,
     limit: Duration,
+    max_credit: Duration,
     mut step: impl FnMut(Duration, Duration) -> Result<bool, String>,
     mut elapsed_step: impl FnMut() -> Duration,
 ) -> Result<(), String> {
@@ -45,8 +55,8 @@ fn poll_until_with(
             return Ok(());
         }
         let dt = elapsed_step();
-        let paused = dt > MAX_STEP_CREDIT;
-        waited = waited.saturating_add(dt.min(MAX_STEP_CREDIT));
+        let paused = dt > max_credit;
+        waited = waited.saturating_add(dt.min(max_credit));
         if paused {
             eprintln!("renderer retirement: {what} resumed after a {:.1} s pause; continuing wait", dt.as_secs_f64());
             note = waited + NOTE_EVERY;

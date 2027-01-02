@@ -3080,7 +3080,23 @@ pub struct InstancedModel {
     /// The model's GlassMaterial meshes (refused from the Standard draws) and their glass binding.
     pub glass: glass::ModelGlass,
 }
+fn validate_instance_world(world: &[f32; 16]) -> Result<()> {
+    need(world.iter().all(|x| x.is_finite()), "finite instance world")
+}
+
 impl ModelInstances {
+    /// Stage the resident missile set once for this frame.
+    pub fn stage_missiles(models: &mut Option<Self>, stage: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if let Some(m) = models.as_mut() {
+            if let Err(e) = stage(m) {
+                // Record still visits this set. Discard the prefix and keep the loaded indices valid.
+                m.retain_complete_instances(0);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Material groups and final vertex rows used by a particular instance model.
     pub fn drawable_meshes(&self, index: usize) -> &[ActorMesh] {
         &self.models[index].pose.meshes
@@ -3636,7 +3652,7 @@ impl ModelInstances {
             if m.views.is_none() && shared_views.is_some() {
                 m.views = shared_views;
             }
-            need(world.iter().all(|x| x.is_finite()), "finite instance world")?;
+            validate_instance_world(world)?;
             if ring_full {
                 self.skipped_ring_full += 1;
                 continue;
@@ -6199,7 +6215,7 @@ impl PlayerActor {
                     if crate::fur_shared::on() && crate::fur_shared::hair_cache_on() {
                         let t_shared = std::time::Instant::now();
                         let programs = std::sync::Arc::new(programs);
-                        let shared = std::sync::Arc::new(crate::map_hair::HairShared::new(owner, root, &programs, &self.set.hair, &self.set.reflectance)?);
+                        let shared = std::sync::Arc::new(crate::map_hair::HairShared::build(owner, root, &programs, crate::map_hair::HairMeshInputs::MaterialsOnly(&self.set.hair), &self.set.reflectance)?);
                         crate::fur_shared::insert_ready(owner, &self.set, (programs.clone(), shared.clone()), t_shared.elapsed().as_secs_f64() * 1e3);
                         return crate::map_hair::HairGpu::bind_shared(owner, &programs, &shared, &self.set.hair, views, &crate::spot_shadow::lights(pipeline), &b);
                     }
@@ -7747,6 +7763,48 @@ mod tests {
             checked += 1;
         }
         eprintln!("fast_object_loader_matches_group_filter: {checked} models checked");
+    }
+
+    #[test]
+    fn missile_stage_error_discards_all_placements_and_reuses_resident_set() {
+        let files = d2r_assets::gamefiles::require();
+        let path = "data/hd/missiles/arrow/arrow_lod0.model";
+        files.read(path).expect("installed arrow model");
+        let mut src = d2r_assets::source::ExtractedFolder::new(files.mirror()).unwrap();
+        // Two independent lists make a first-model-only discard observable.
+        let set = ModelInstances::load(&mut src, &[path, path]).unwrap();
+        let id = set.instance_id;
+        let mut models = Some(set);
+        let valid = glam::Mat4::IDENTITY.to_cols_array();
+        let mut invalid = valid;
+        invalid[12] = f32::NAN;
+        let error = ModelInstances::stage_missiles(&mut models, |m| {
+            validate_instance_world(&valid)?;
+            // Inject the record inputs directly, without a GPU or a donor window.
+            m.models[0].staged.push((256, None, u32::MAX, 0.0));
+            m.models[1].staged.push((512, Some(128), u32::MAX, 0.0));
+            assert!(m.models.iter().all(|model| model.staged.len() == 1));
+            validate_instance_world(&invalid)
+        }).unwrap_err();
+        assert!(error.to_string().contains("finite instance world"));
+
+        // Record runs before the next stage can reset any lists.
+        let resident = models.as_ref().expect("stage failure dropped resident missiles");
+        assert_eq!(resident.instance_id, id);
+        assert_eq!(resident.models.len(), 2);
+        assert!(resident.models.iter().all(|model| model.staged.is_empty()));
+
+        let fresh = (768, Some(384), u32::MAX, 0.0);
+        ModelInstances::stage_missiles(&mut models, |m| {
+            assert_eq!(m.instance_id, id);
+            validate_instance_world(&valid)?;
+            m.models[1].staged.push(fresh);
+            Ok(())
+        }).unwrap();
+        let resident = models.as_ref().unwrap();
+        assert_eq!(resident.instance_id, id);
+        assert!(resident.models[0].staged.is_empty());
+        assert_eq!(resident.models[1].staged.as_slice(), &[fresh]);
     }
 
     #[test]

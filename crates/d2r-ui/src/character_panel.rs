@@ -50,8 +50,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::character_tooltips;
 use crate::assets::{Assets, UiMode};
+use crate::character_tooltips;
 use crate::draw::Rect;
 use crate::inventory_layout::{GridImageLayout, PanelBackground, PanelTransform};
 use crate::jsonc::{self, LRect, Profile};

@@ -58,14 +58,14 @@ thiserror = "=2.0.21"
 toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse", "display"] }
 # Shared 3-tier mod runtime from d2-proto (default-features = false here so CPU-only engine crates
 # do not pull wasmi unless they enable the `wasm` feature; d2-mod enables wasmi's `portable-dispatch`).
-d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "dafc5b624252d76d9c900bddbc7b21590e0dc463", default-features = false }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "f220db81427be44e7c576edfe2142e3a5d7326a0", default-features = false }
 sha2 = "=0.10.9"
 byteorder = "=1.5.0"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 # CASC reader migration (owner request 2026-12-11): the installed CASC storage is read by the pure-Rust casc-reader
 # (public MIT repository github.com/5andr0/casc-reader-rs; crate casc-reader, library casc_reader). d2r-client patches
 # it to the sibling checkout ../casc-reader-rs in its committed .cargo/config.toml, like this repository.
-casc-reader = { git = "https://github.com/5andr0/casc-reader-rs", rev = "a8a694f8b15a308418768e1fab620c038dc3fa04" }
+casc-reader = { git = "https://github.com/5andr0/casc-reader-rs", rev = "c2a384ef0d1195c19bff805736ba3ee9ea5c0464" }
 # Zstandard is structured-zstd, called directly as
 # `structured_zstd::encoding` / `structured_zstd::decoding` (pure Rust, Apache-2.0, from ruzstd, MIT;
 # no C, no build script). Default features off: no command-line tool (and its `libc`), no

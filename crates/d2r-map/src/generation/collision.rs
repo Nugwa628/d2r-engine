@@ -7,12 +7,12 @@
 //! `u8` DT1 sub-tile collision flags, then `u8` `known` (0/1).
 //!
 //! Original (read at run time from extracted roots, never embedded): `lvltypes.txt`
-//! (Id 2 `File 1..32`), `lvlprest.txt` (`File1..6`), DS1 floor/wall/orientation
+//! (per-type `File 1..32`), `lvlprest.txt` (`File1..6`), DS1 floor/wall/orientation
 //! layers and tile file lists, DT1 7.6 tile headers (type/style/sequence/rarity,
 //! material flags at +6, 25 sub-tile flag bytes at +40 stored bottom row first).
 //!
 //! AUTHORED (from_window_sources adapter rules, retained unchanged):
-//! * generated-room DT1 libraries = lvltypes Id 2 files of the room's step F
+//! * generated-room DT1 libraries = the layout level type's files selected by the step F
 //!   `dt1Mask` ([`super::floors::InteriorRoom::dt1_mask`]); generated rooms use the
 //!   generator's 9x9 `floor`/`wall`/`tileType` arrays, 8x8 used, floor type 0 and
 //!   wall type = `tileType`;
@@ -224,8 +224,8 @@ fn reachable_candidates(buffer: &[(i32, [u8; 25])]) -> Result<impl Iterator<Item
 /// Immutable original tables shared by every piece.
 #[derive(Clone, Debug)]
 pub struct CollisionTables {
-    /// lvltypes Id 2 `File 1..32` as `data/global/tiles/<lower>`.
-    wild_files: Vec<String>,
+    /// lvltypes Id -> `File 1..32` as `data/global/tiles/<lower>`.
+    wild_files: HashMap<i32, Vec<String>>,
     /// lvlprest Def -> File1..6.
     preset_files: HashMap<i64, Vec<String>>,
     /// The lvlprest Defs with `FillBlanks` ([`blank_fill_on`]).
@@ -242,8 +242,15 @@ impl CollisionTables {
             ExcelTable::parse(read(source, &format!("data/global/excel/{n}"))?.bytes()).map_err(cerr)
         };
         let types = excel(source, "lvltypes.txt")?;
-        let row = types.rows.iter().find(|r| field(r, "Id") == "2").ok_or_else(|| cerr("lvltypes Id 2"))?;
-        let wild_files = (1..=32).map(|i| format!("data/global/tiles/{}", norm(field(row, &format!("File {i}"))))).collect();
+        let mut wild_files = HashMap::new();
+        for row in &types.rows {
+            let Ok(id) = field(row, "Id").trim().parse::<i32>() else { continue };
+            let files = (1..=32).map(|i| format!("data/global/tiles/{}", norm(field(row, &format!("File {i}"))))).collect();
+            wild_files.insert(id, files);
+        }
+        if !wild_files.contains_key(&super::floors::DEFAULT_LEVEL_TYPE) {
+            return Err(cerr("lvltypes Id 2"));
+        }
         let mut preset_files = HashMap::new();
         let mut preset_fill_blanks = BTreeSet::new();
         let mut preset_logicals = BTreeSet::new();
@@ -583,11 +590,13 @@ pub fn piece_collision(
     let mut b = Builder { reader, out: PieceCollision::default() };
     let empty = Vec::new();
     let level_id = joined["levelId"].as_i64().unwrap_or(0);
-    let level_type = i64::from(super::floors::layout_level_type(&joined).map_err(|e| cerr(e.to_string()))?);
+    let level_type = super::floors::layout_level_type(&joined).map_err(|e| cerr(e.to_string()))?;
     for r in joined["interiorRooms"].as_array().unwrap_or(&empty) {
         let cell = [int(&r["x"], "room x")?, int(&r["y"], "room y")?];
         let mask = *masks.get(&cell).ok_or_else(|| cerr(format!("no step F dt1Mask for room {cell:?}")))?;
-        let libs: Vec<String> = (0..32).filter(|i| mask >> i & 1 != 0).map(|i| tables.wild_files[i].clone()).collect();
+        // Step F mask bits index this level type's files. Presets resolve their own type below.
+        let files = tables.wild_files.get(&level_type).ok_or_else(|| cerr(format!("lvltypes has no Id {level_type}")))?;
+        let libs: Vec<String> = (0..32).filter(|i| mask >> i & 1 != 0).map(|i| files[i].clone()).collect();
         let arr = |n: &str| r[n].as_array().ok_or_else(|| cerr(format!("room {n}")));
         let (floor, wall, types) = (arr("floor")?, arr("wall")?, arr("tileType")?);
         let at = |a: &Vec<Value>, i: usize| a.get(i).and_then(Value::as_u64).ok_or_else(|| cerr("room array value"));
@@ -618,7 +627,7 @@ pub fn piece_collision(
             continue;
         };
         let info = b.reader.ds1(&path)?;
-        let libs = tables.preset_libs(p, def, level_id, level_type)?;
+        let libs = tables.preset_libs(p, def, level_id, i64::from(level_type))?;
         let (w, h) = (info.width, info.height);
         let owner = p["levelId"].as_i64().unwrap_or_else(|| layout["levelId"].as_i64().unwrap_or(0));
         let summit_exit = owner == 120 && def == 1089
@@ -949,12 +958,184 @@ mod source_identity_tests {
         piece_collision(&layout, 0, &PieceFloors::default(), &tables, &mut CollisionReader::new(&mut src))
     }
 
+    #[test]
+    #[ignore = "requires installed game files, default picks and stock 95032 tables, run alone"]
+    fn installed_generated_room_floor_sources_and_walk_cells() {
+        use crate::generation::{
+            assembly::PresetFiles,
+            floors::{FloorReader, FloorTables, piece_floors},
+            seed_pairing::UserSeed,
+            seed_world::{PlanOptions, SeedGenerator},
+            special_tiles,
+            world::ORIGIN_TILE,
+        };
+        let files = d2r_assets::gamefiles::require();
+        let mut src = d2r_assets::source::ExtractedFolder::new(files.mirror()).unwrap();
+        let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+        let tables = CollisionTables::load(&mut src).unwrap();
+        let floors = FloorTables::load(&mut src).unwrap();
+        let rows = src.read("data/global/excel/lvlprest.txt").unwrap();
+        let presets = PresetFiles::from_lvlprest_txt(&String::from_utf8_lossy(rows.bytes())).unwrap();
+        assert!(special_tiles::enabled() && special_tiles::variant_picks_on());
+        for (level, ty, mask, style, path, count) in [
+            (2, 2, 0x44103, 0, "data/global/tiles/act1/town/floor.dt1", 12),
+            (117, 31, 0x380433, 6, "data/global/tiles/expansion/siege/snow.dt1", 19),
+        ] {
+            let plan = generator.level_plan(UserSeed::CommandLine(3101), 0, level, &PlanOptions::default()).unwrap().plan;
+            let mut layout = serde_json::to_value(plan.to_layout(generator.tables()).unwrap()).unwrap();
+            assert_eq!(crate::generation::floors::layout_level_type(&layout).unwrap(), ty);
+            let report = special_tiles::annotate_layout_from(&mut layout, &presets, &mut src).unwrap();
+            assert!(report.generated_rooms > 0, "{:?}", report.skipped);
+            let step = piece_floors(&layout, 0, ORIGIN_TILE, &floors, &mut FloorReader::new(&mut src)).unwrap();
+            assert!(step.interior_rooms.len() > 1);
+            let piece = piece_collision(&layout, 0, &step, &tables, &mut CollisionReader::new(&mut src)).unwrap();
+            let gate = piece.gate.as_ref().unwrap();
+            let mut witnesses = 0;
+            for r in &piece.records {
+                let Provenance::GeneratedRoom { cell, layer: "floor" } = &r.provenance else { continue };
+                if (r.style, r.sequence) != (style, 0) || r.packed & GATE_REJECT_BIT != 0 {
+                    continue;
+                }
+                let room = step.interior_rooms.iter().find(|room| room.cell == *cell).unwrap();
+                if room.dt1_mask != mask {
+                    continue;
+                }
+                // A variant pick replaces candidates with a singleton. Check the original list.
+                assert_eq!(r.candidates.len(), count, "level {level}, tile {:?}", r.tile);
+                assert!(r.candidates.iter().all(|(name, _)| name == path));
+                assert_eq!(r.flags, Some([0; 25]));
+                let [x, z] = r.tile.map(|v| v as usize * 5);
+                if (z..z + 5).all(|row| (x..x + 5).all(|col| {
+                    let i = row * gate.width as usize + col;
+                    gate.known[i] == 1 && gate.flags[i] & 9 == 0
+                })) {
+                    witnesses += 1;
+                }
+            }
+            assert!(witnesses > 0, "no fully open base-mask floor for level {level}");
+        }
+    }
+
     fn preset_collision(header: &str, b: &[u8], c: &[u8]) -> PieceCollision {
         try_preset_collision(header, b, c).unwrap()
     }
 
     fn lib_tile(lib: &str, index: u32) -> (String, u32) {
         (lib.to_string(), index)
+    }
+
+    fn generated_files() -> Files {
+        Files(HashMap::from([
+            ("data/global/excel/lvltypes.txt".into(), concat!(
+                "Id\tFile 1\tFile 32\n",
+                "2\tAct1/Grass.dt1\tunused.dt1\n",
+                "bad\tmissing.dt1\tunused.dt1\n",
+                "31\told.dt1\tunused.dt1\n",
+                " 31 \tExpansion\\Snow.dt1\tIce.dt1\n",
+            ).as_bytes().to_vec()),
+            ("data/global/excel/lvlprest.txt".into(), b"Def\tDt1Mask\tFile1\n".to_vec()),
+            ("data/global/excel/levels.txt".into(), b"Id\tLevelType\n40\t2\n".to_vec()),
+            ("data/global/excel/lvlwarp.txt".into(), b"Id\tLitVersion\n".to_vec()),
+            ("data/global/tiles/act1/grass.dt1".into(), dt1_with_tiles(&[(0, 0, 0, 1, 0)])),
+            ("data/global/tiles/expansion/snow.dt1".into(), dt1_with_tiles(&[
+                (0, 6, 0, 1, 0), (0, 0, 0, 1, 1), (1, 6, 0, 1, 8),
+            ])),
+            ("data/global/tiles/ice.dt1".into(), dt1_with_tiles(&[(0, 6, 0, 1, 8)])),
+        ]))
+    }
+
+    fn generated_piece(
+        tables: &CollisionTables,
+        reader: &mut CollisionReader,
+        level_type: Option<Value>,
+        mask: u32,
+        floor: u32,
+        wall: u32,
+    ) -> Result<PieceCollision> {
+        // Piece one starts eight cells to the right. Step F already uses joined cells.
+        let mut layout = json!({
+            "gridWidth": 8, "gridHeight": 1, "levelId": 40,
+            "interiorRooms": [{
+                "x": 0, "y": 0, "floor": vec![floor; 81],
+                "wall": vec![wall; 81], "tileType": vec![1; 81],
+            }],
+        });
+        if let Some(t) = level_type {
+            layout["levelType"] = t;
+        }
+        let floors = PieceFloors {
+            interior_rooms: vec![super::super::floors::InteriorRoom {
+                cell: [8, 0], absolute_room: [8, 0], init_seed: 0, dt1_mask: mask, floors: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        piece_collision(&layout, 1, &floors, tables, reader)
+    }
+
+    #[test]
+    fn generated_room_uses_its_level_type_for_floors_and_walls() {
+        let mut src = generated_files();
+        let tables = CollisionTables::load(&mut src).unwrap();
+        let mut reader = CollisionReader::new(&mut src);
+        let mut sample = |ty, mask, floor, wall| {
+            let piece = generated_piece(&tables, &mut reader, ty, mask, floor, wall).unwrap();
+            let gate = piece.gate.unwrap();
+            assert_eq!(gate.origin, [320, 0]);
+            (gate.known_count(), gate.blocked_known())
+        };
+        let snow = 0x60_00c2;
+        let grass = 0xc2;
+        let cells = 40 * 40;
+        assert_eq!(sample(Some(json!(31)), 1, snow, 0), (cells, 0));
+        assert_eq!(sample(Some(json!(2)), 1, snow, 0), (0, 0));
+        assert_eq!(sample(None, 1, grass, 0), (cells, 0));
+        assert_eq!(sample(Some(Value::Null), 1, grass, 0), (cells, 0));
+        assert_eq!(sample(Some(json!(31)), 1, grass, 0), (cells, cells));
+        assert_eq!(sample(Some(json!(31)), 1, snow, snow), (cells, cells));
+        assert_eq!(sample(Some(json!(31)), 1 << 31, snow, 0), (cells, cells));
+        assert_eq!(sample(Some(json!(31)), 0, snow, 0), (0, 0));
+        let both = generated_piece(&tables, &mut reader, Some(json!(31)), 0x8000_0001, snow, 0).unwrap();
+        assert_eq!(both.records[0].candidates, [
+            lib_tile("data/global/tiles/expansion/snow.dt1", 0),
+            lib_tile("data/global/tiles/ice.dt1", 0),
+        ]);
+    }
+
+    #[test]
+    fn generated_room_rejects_bad_types_without_substituting_grass() {
+        let mut src = generated_files();
+        let tables = CollisionTables::load(&mut src).unwrap();
+        let mut reader = CollisionReader::new(&mut src);
+        for ty in [json!("31"), json!(1.5), json!(2147483648_i64), json!(-2147483649_i64)] {
+            let err = generated_piece(&tables, &mut reader, Some(ty), 1, 0xc2, 0).unwrap_err();
+            assert!(err.0.contains("layout levelType"));
+        }
+        let err = generated_piece(&tables, &mut reader, Some(json!(99)), 1, 0xc2, 0).unwrap_err();
+        assert_eq!(err.0, "lvltypes has no Id 99");
+    }
+
+    #[test]
+    fn generated_tables_require_the_default_type() {
+        let mut src = generated_files();
+        src.0.insert("data/global/excel/lvltypes.txt".into(), b"Id\tFile 1\n31\tsnow.dt1\n".to_vec());
+        assert_eq!(CollisionTables::load(&mut src).unwrap_err().0, "lvltypes Id 2");
+    }
+
+    #[test]
+    fn preset_only_piece_resolves_its_own_type_without_a_generated_row() {
+        let mut src = generated_files();
+        src.0.insert("data/global/excel/lvlprest.txt".into(), b"Def\tDt1Mask\tFile1\n9\t1\tp.ds1\n".to_vec());
+        src.0.insert("data/global/tiles/p.ds1".into(), ds1_floor_cell(&[], 1));
+        for file in ["act1/outdoors/blank", "act1/barracks/inviswal", "act1/barracks/warp"] {
+            src.0.insert(format!("data/global/tiles/{file}.dt1"), empty_dt1());
+        }
+        let tables = CollisionTables::load(&mut src).unwrap();
+        let layout = json!({
+            "gridWidth": 1, "gridHeight": 1, "levelType": 99,
+            "tiles": [{"def": 9, "fileIndex": 0, "x": 0, "y": 0, "levelId": 40}],
+        });
+        let p = piece_collision(&layout, 0, &PieceFloors::default(), &tables, &mut CollisionReader::new(&mut src)).unwrap();
+        assert_eq!(p.records[0].candidates, [lib_tile("data/global/tiles/act1/grass.dt1", 0)]);
     }
 
     #[test]

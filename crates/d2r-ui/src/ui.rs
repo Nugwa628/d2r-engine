@@ -467,6 +467,10 @@ impl<'a> Ui<'a> {
 
     /// Press-and-release-inside button behaviour.
     pub fn interact(&mut self, wid: Id, r: Rect, enabled: bool) -> Resp {
+        self.interact_with_release(wid, r, enabled, self.input.released)
+    }
+
+    pub(crate) fn interact_with_release(&mut self, wid: Id, r: Rect, enabled: bool, released: bool) -> Resp {
         let hovered = enabled && self.over(r);
         if hovered {
             self.st.hovered = Some(wid);
@@ -479,7 +483,7 @@ impl<'a> Ui<'a> {
         if self.st.active == Some(wid) {
             self.consumed = true;
             resp.held = hovered && self.input.down;
-            if self.input.released {
+            if released {
                 resp.clicked = hovered;
                 self.st.active = None;
             }

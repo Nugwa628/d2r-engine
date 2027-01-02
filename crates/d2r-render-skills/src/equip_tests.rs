@@ -41,6 +41,31 @@ fn skill_clip_is_its_own_state_then_the_generic_mode_in_the_family() {
     assert!(skill_action(&s, &p, 99, "SQ", "hth").is_err(), "no SQ generic state");
 }
 
+
+#[test]
+fn shared_first_clip_keeps_steps_without_changing_scalar_playback() {
+    let mut machine = states();
+    let skills = SkillModes::from_rows(&skill_rows());
+    machine["states"][2]["animationBindings"]["hth"] = json!(["sor_hth_cast"]);
+    for label in ["State_FrozenOrb", "State_Cast"] {
+        machine["states"][2]["_name"] = json!(label);
+        let mut a = actions(&machine, &plrmode(), &skills, "sor", "hth");
+        let generic = a.modes["SC"].clone();
+        assert_eq!(a.steps.get(&64), Some(&vec![
+            (label.to_owned(), "sor_hth_cast".to_owned()),
+            ("State_FrozenOrb_2".to_owned(), "sor_hth_orb2".to_owned()),
+        ]));
+        assert_eq!(a.for_skill(64), Some(&generic));
+        assert!(!a.skills.contains_key(&64));
+        for clip in ["sor_hth_cast", "sor_hth_orb2"] {
+            assert_eq!(a.clips().iter().filter(|c| c.as_str() == clip).count(), 1);
+        }
+        a.drop_clip("sor_hth_orb2");
+        assert!(!a.steps.contains_key(&64));
+        assert_eq!(a.for_skill(64), Some(&generic));
+    }
+}
+
 #[test]
 fn actions_list_generic_modes_and_own_skill_clips() {
     let a = actions(&states(), &plrmode(), &SkillModes::from_rows(&skill_rows()), "sor", "stf");
@@ -981,4 +1006,34 @@ fn a_renamed_row_takes_no_installed_state_even_when_its_label_ends_in_the_new_na
     let row = RowIdentity::Renamed(&rows[&223]);
     assert!(!row.names(&state("Transformation_werewolf")));
     assert!(row.names(&state("Authored_Werewolf")));
+}
+
+#[test]
+fn unarmed_attack_promotes_in_binding_order() {
+    let mut machine = states();
+    let modes = plrmode();
+    let skills = SkillModes::from_rows(&skill_rows());
+    machine["states"][1]["animationBindings"]["hth"] = json!(["", "z", "a", "m"]);
+    let mut table = actions(&machine, &modes, &skills, "sor", "hth");
+    let rows = crate::attack::a1_rows(&machine, &modes, &|c| c != "z", &mut vec![]);
+    assert_eq!(rows.get("hth").map(|v| v.1.as_str()), Some("a"), "missing first A1 must promote");
+    assert_eq!(rows["1hs"].1, "sor_1hs_attack1");
+    assert!(crate::attack::a1_rows(&machine, &modes, &|_| false, &mut vec![]).is_empty());
+    assert!(!table.clips().iter().any(String::is_empty));
+    table.drop_clip("a");
+    for clip in ["z", "m"] {
+        assert_eq!(table.for_skill(0).unwrap().1, clip);
+        table.drop_clip(clip);
+    }
+    assert!(table.for_skill(0).is_none());
+}
+
+#[test]
+fn unarmed_attack_rejects_ambiguous_generic_rows() {
+    let mut machine = states();
+    let duplicate = machine["states"][1].clone();
+    machine["states"].as_array_mut().unwrap().push(duplicate);
+    let modes = plrmode();
+    assert!(crate::attack::a1_rows(&machine, &modes, &|_| true, &mut vec![]).is_empty());
+    assert!(actions(&machine, &modes, &SkillModes::from_rows(&skill_rows()), "sor", "hth").for_skill(0).is_none());
 }

@@ -48,8 +48,28 @@ fn level_speed_on() -> bool {
     std::env::var("D2R_WARCRY_LEVEL_SPEED").map_or(true, |v| v.trim() != "0")
 }
 
-/// The connected client's noted level of a local skill (None: not noted).
+// Some synchronous effect builders only receive the skill id. Hide the ordinary
+// rank cache while they construct an item effect, including when its rank is unknown.
+thread_local! {
+    static ITEM_RANK: std::cell::Cell<Option<(u32, Option<u8>)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_item_rank<T>(skill: u32, rank: Option<u8>, build: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(u32, Option<u8>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ITEM_RANK.set(self.0);
+        }
+    }
+    let _restore = Restore(ITEM_RANK.replace(Some((skill, rank))));
+    build()
+}
+
+/// During item attachment only the item's own skill has a reported rank.
 pub(crate) fn local_level(skill: u32) -> Option<u8> {
+    if let Some((id, rank)) = ITEM_RANK.get() {
+        return rank.filter(|_| id == skill);
+    }
     LOCAL_LEVELS.lock().ok().and_then(|levels| levels.get(&skill).copied())
 }
 
@@ -66,7 +86,7 @@ pub fn note_local_level(skill: u32, level: Option<u8>) {
 /// The ring's per-tick distances at the noted level: do func 25 creates the ring with velocity
 /// `Vel + cltcalc1(lvl)` (VelLev is 0 for the admitted rings). Falls back to the level-1 table.
 fn level_distances(skill: u32, visual: &Visual, fallback: &Arc<[f32]>) -> (Arc<[f32]>, i32) {
-    let level = LOCAL_LEVELS.lock().ok().and_then(|levels| levels.get(&skill).copied()).unwrap_or(1);
+    let level = local_level(skill).unwrap_or(1);
     let adder = usize::from(level).checked_sub(1).and_then(|k| visual.adders.get(k)).copied().unwrap_or(0);
     if !level_speed_on() || adder == 0 {
         return (fallback.clone(), i32::from(level));

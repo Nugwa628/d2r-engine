@@ -2,9 +2,8 @@
 //!
 //! - **Mode.** The skill's skills.txt `anim`, read by [`ModeTables`] (the tables the HD host uses): A1, A2, TH, KK,
 //!   S1-S4 or SC. Attack (skill 0) is A1. A skill without `anim` (stances, passives) has no action pose.
-//! - **Rate.** SC, and a sequence whose `seqtrans` is SC, step at the cast rate; A1, A2, TH and KK, and sequences on
-//!   them, at the attack rate; S1-S4 and the other sequences at the attack rate only with skills.txt `UseAttackRate`,
-//!   else at 100% (D2MOO `Units.cpp` `gaPlayerModesAnimModulators`, `UNITS_IsSeqAnimSpeedModulatedByFCR`).
+//! - **Rate.** For sequences with shared timing, use the SQ speed and cast or sequence rate.
+//!   Other actions keep their mode-specific rate and COF speed.
 //! - **Length.** Every frame of the drawn COF's AnimData record once: `ceil(frames x 256 / step)` game ticks.
 //!   [`ModeTables`] counts one tick less for an ordinary mode (the server may start the next action there); the picture
 //!   keeps the last frame for that tick, so a repeated attack does not flash the standing pose.
@@ -34,6 +33,9 @@ enum Rate {
 pub struct LegacyAction {
     pub skill: u32,
     rows: Vec<(M, u16)>,
+    // A sequence can have fewer picture rows than clock rows (one-handed Jab).
+    // Sampling clamps to the last available pose through the final display tick.
+    clock_rows: u32,
     /// Rows per game tick, Q8.
     step: u32,
     /// The row a held channel (skills.txt `repeat` 1) waits on: `seqinput`.
@@ -78,8 +80,20 @@ impl LegacyAction {
             if let Some(rows) = sequence_frames(seqnum, family)
                 && rows.iter().all(|(m, _)| has_cof(m.code(), family))
             {
-                let speed = trans_mode.and_then(|m| speed_of(m, family)).map_or(BASE_SPEED, |r| r.speed);
-                let rate = trans_mode.map_or(if uses_attack_rate { Rate::Attack } else { Rate::Base }, |m| mode_rate(m, uses_attack_rate));
+                let shared_clock = if trans == "SC" {
+                    crate::attack::cast_sequence_rows(seqnum).map(|(count, _)| (count, cast_rate_pct(rates.fcr)))
+                } else {
+                    crate::attack::sequence_rows(seqnum, family)
+                        .map(|(count, _)| (count, crate::attack::sequence_rate_pct(rates.attack, uses_attack_rate)))
+                };
+                let (clock_rows, sequence_step) = if let Some((count, pct)) = shared_clock {
+                    let speed = tables.sequence_speed(token, family);
+                    (count, (u64::from(speed) * u64::from(pct) / 100).clamp(1, i16::MAX as u64) as u32)
+                } else {
+                    let speed = trans_mode.and_then(|m| speed_of(m, family)).map_or(BASE_SPEED, |r| r.speed);
+                    let rate = trans_mode.map_or(if uses_attack_rate { Rate::Attack } else { Rate::Base }, |m| mode_rate(m, uses_attack_rate));
+                    (rows.len() as u32, step(speed, rate))
+                };
                 let hold_row = tables.seq_hold.get(&skill).copied().filter(|&row| row < rows.len() as u32);
                 let travel_rows = match seqnum {
                     4 => Some(rows.iter().take_while(|(m, _)| *m == M::Run).count() as u32),
@@ -87,7 +101,7 @@ impl LegacyAction {
                     _ => None,
                 };
                 let travels = matches!(seqnum, 4 | 10 | 13 | 14);
-                return Some(Self { skill, rows, step: step(speed, rate), hold_row, travels, travel_rows });
+                return Some(Self { skill, rows, clock_rows, step: sequence_step, hold_row, travels, travel_rows });
             }
             trans_mode.unwrap_or(if uses_attack_rate { M::Attack } else { M::Cast })
         } else {
@@ -102,6 +116,7 @@ impl LegacyAction {
         let record = speed_of(drawn, wc)?;
         Some(Self {
             skill,
+            clock_rows: record.frames.min(u32::from(u16::MAX)),
             rows: (0..record.frames.min(u32::from(u16::MAX)) as u16).map(|f| (drawn, f)).collect(),
             step: step(record.speed, mode_rate(mode, uses_attack_rate)),
             hold_row: None,
@@ -120,7 +135,7 @@ impl LegacyAction {
     }
 
     pub fn duration_s(&self) -> f32 {
-        (self.rows.len() as u32 * BASE_SPEED).div_ceil(self.step) as f32 / CLASSIC_HZ
+        (self.clock_rows * BASE_SPEED).div_ceil(self.step) as f32 / CLASSIC_HZ
     }
 
     /// The (mode, frame) drawn `elapsed_s` after the start; None once the action is over.
@@ -405,6 +420,37 @@ mod tests {
         assert_eq!((a.mode(), a.rows().len()), (M::Attack, 19));
         // Only the bare-hand cast exists for this family.
         assert_eq!(mode("ne", "xbw", 0), M::Cast);
+    }
+
+    #[test]
+    fn legacy_sequence_uses_shared_speed_and_raw_rates() {
+        let mut t = tables();
+        let rates = |attack| CastRates { fcr: 0, attack: AttackRates { attack, other_anim: 50 } };
+        let duration = |tables: &ModeTables, attack| {
+            LegacyAction::resolve(tables, "ai", "ht2", 260, rates(attack), &|_, _| true).unwrap().duration_s()
+        };
+        // No SQ record. The A1 speed of 208 must not set the clock.
+        assert_eq!(duration(&t, 100), 23. / 25.);
+        assert_eq!(duration(&t, 200), 10. / 25.);
+        t.use_attack_rate.remove(&260);
+        assert_eq!(duration(&t, 200), 32. / 25.);
+    }
+
+    #[test]
+    fn jab_keeps_the_last_pose_until_the_shared_sequence_ends() {
+        let mut t = tables();
+        t.anim.insert(10, "SQ".into());
+        t.seq.insert(10, ("A1".into(), 1));
+        for (family, poses, ticks) in [("1ht", 18, 21u32), ("2ht", 21, 21), ("hth", 13, 13)] {
+            let rates = CastRates { fcr: 0, attack: AttackRates::default() };
+            let action = LegacyAction::resolve(&t, "am", family, 10, rates, &|_, _| true).unwrap();
+            let timing = t.sequence_timing(0, 10, family, rates.attack).unwrap();
+            assert_eq!(action.rows().len(), poses);
+            assert_eq!(timing.cycle_ticks + 1, ticks);
+            assert_eq!(action.duration_s(), ticks as f32 / CLASSIC_HZ);
+            assert_eq!(action.sample(timing.cycle_ticks as f32 / CLASSIC_HZ), action.rows().last().copied());
+            assert_eq!(action.sample(action.duration_s()), None);
+        }
     }
 
     #[test]

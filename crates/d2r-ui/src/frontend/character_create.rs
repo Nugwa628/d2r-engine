@@ -220,6 +220,11 @@ impl CharacterCreate {
         validate_character_name(self.name.text()).err()
     }
 
+    // Warlock eligibility belongs to the host's separate ruleset gate.
+    fn expansion_only(&self) -> bool {
+        matches!(self.class, Some(5 | 6))
+    }
+
     fn request(&self) -> Option<CreateEvent> {
         let class = self.class?;
         let min_version = usize::from(!self.classic_enabled);
@@ -245,6 +250,9 @@ impl CharacterCreate {
         self.clamp_version_and_class();
         if self.offline {
             self.ladder = false;
+        }
+        if self.expansion_only() {
+            self.version = 1;
         }
         // keys: the name field always takes them (alwaysAcceptsKeyInput)
         for &k in keys {
@@ -273,6 +281,13 @@ impl CharacterCreate {
         let max_len = t.get("InputText").and_then(|n| n.num("maxStringLength")).unwrap_or(15.) as usize;
         self.name.max_chars = max_len;
         let versions: Vec<String> = self.version_keys().iter().map(|k| ui.assets.text(k)).collect();
+        let over_version = t.get("GameVersionDropdown").is_some_and(|n| {
+            let field = tree::rect(ui, n, [0., 0.]);
+            let up = n.fields.get("expandUpwards").and_then(|v| v.as_bool()) == Some(true);
+            field.contains(ui.input.cursor)
+                || (ui.st.open_dropdown == Some(id(&["frontend/create", &n.name]))
+                    && super::dropdown_list::list_rect(field, versions.len(), up).contains(ui.input.cursor))
+        });
         let class_title_style = t.get("ClassTitle").map(|n| n.style("style"));
         let hidden = if self.offline { HIDDEN_OFFLINE } else { HIDDEN };
         let version_id = id(&["frontend/create", "GameVersionDropdown"]);
@@ -286,7 +301,7 @@ impl CharacterCreate {
                 let Some(class) = CLASS_KEYS.iter().position(|k| *k == n.name) else { return true };
                 let class_allowed = self.class_allowed(class as u8);
                 let r = tree::rect(ui, n, [0., 0.]);
-                let resp = ui.interact(id(&["frontend/create/class", &n.name]), r, !busy && class_allowed);
+                let resp = ui.interact(id(&["frontend/create/class", &n.name]), r, !busy && class_allowed && !over_version);
                 if resp.clicked && self.class != Some(class as u8) {
                     // HYPOTHESIS (sounds.txt rows `cursor_<class>_select` / `_deselect`, classic index 17 to 26 and
                     // 4707 to 4710, redirected to the `_hd` rows; no layout names them): the chosen class's select
@@ -296,6 +311,9 @@ impl CharacterCreate {
                     }
                     ui.sounds.push(format!("cursor_{}_select_hd", CLASS_KEYS[class].to_ascii_lowercase()));
                     self.class = Some(class as u8);
+                    if self.expansion_only() {
+                        self.version = 1;
+                    }
                     if polish && self.validation_error.as_deref() == Some("Select a hero class first.") {
                         self.validation_error = None;
                     }
@@ -372,6 +390,9 @@ impl CharacterCreate {
                     true
                 }
                 "GameVersionDropdown" => {
+                    if !version_enabled && ui.st.open_dropdown == Some(id(&["frontend/create", &n.name])) {
+                        ui.st.open_dropdown = None;
+                    }
                     let min_version = usize::from(!self.classic_enabled);
                     let mut idx = self.version.saturating_sub(min_version).min(versions.len().saturating_sub(1));
                     if tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut idx, &versions, version_enabled) {
@@ -426,6 +447,83 @@ mod tests {
         for k in CLASS_KEYS.iter().filter(|k| !matches!(**k, "Necromancer" | "Sorceress")) {
             c.class = Some(at(k));
             assert_eq!(c.selected_loop(), None, "{k}");
+        }
+    }
+
+    #[test]
+    fn classic_create_requests_respect_class_and_offline_ladder() {
+        for offline in [false, true] {
+            for class in 0..=7 {
+                let mut screen = CharacterCreate { class: Some(class), version: 0, offline, ladder: true, hardcore: true, ..Default::default() };
+                screen.name.set_text("Willow");
+                // Even a stale Classic draft must submit Expansion for Druid and Assassin.
+                // The host handles Warlock availability separately.
+                for version in [0, 1] {
+                    screen.version = version;
+                    assert_eq!(screen.request(), Some(CreateEvent::Create(NewCharacter {
+                        name: "Willow".into(), class, ladder: !offline, hardcore: true,
+                        expansion: version == 1 || matches!(class, 5 | 6 | 7),
+                        rotw: false,
+                    })));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn installed_classic_create_locks_and_releases_the_version() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).unwrap();
+        let mut st = UiState::default();
+        let mut rect = |name: &str| {
+            let input = idle();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut st, 1920, 1080);
+            tree::rect(&ui, l.create.get(name).unwrap(), [0., 0.])
+        };
+        let field = rect("GameVersionDropdown");
+        let up = l.create.get("GameVersionDropdown").unwrap().fields.get("expandUpwards").and_then(|v| v.as_bool()) == Some(true);
+        let classic = super::super::dropdown_list::row_rect(field, 0, 2, up).center();
+        let submit = rect("ToGame").center();
+        let base = rect("Sorceress").center();
+        let classes = [(5, rect("Druid").center()), (6, rect("Assassin").center())];
+        let mut run = |screen: &mut CharacterCreate, st: &mut UiState, inputs: &[crate::ui::Input], busy, keys: &[TextKey]| {
+            let mut events = Vec::new();
+            frames(&assets, &mut fonts, st, inputs, 1920, 1080, |ui, _| {
+                events.extend(screen.draw(ui, &l, busy, keys));
+            });
+            events
+        };
+        for (class, area) in classes {
+            let mut screen = CharacterCreate::default();
+            screen.name.set_text("Willow");
+            run(&mut screen, &mut st, &click(field.center()), false, &[]);
+            assert!(st.open_dropdown.is_some());
+            run(&mut screen, &mut st, &click(classic), true, &[]);
+            assert_eq!(screen.version, 1);
+            assert!(st.open_dropdown.is_none());
+            run(&mut screen, &mut st, &click(field.center()), false, &[]);
+            run(&mut screen, &mut st, &click(classic), false, &[]);
+            // The Classic row overlaps the Druid hit area at this resolution.
+            assert_eq!((screen.class, screen.version), (None, 0));
+            run(&mut screen, &mut st, &click(area), true, &[]);
+            assert_eq!((screen.class, screen.version), (None, 0));
+            run(&mut screen, &mut st, &click(area), false, &[]);
+            assert_eq!((screen.class, screen.version), (Some(class), 1));
+            run(&mut screen, &mut st, &click(field.center()), false, &[]);
+            assert!(st.open_dropdown.is_none());
+            let clicked = run(&mut screen, &mut st, &click(submit), false, &[]);
+            screen.version = 0;
+            let events = run(&mut screen, &mut st, &[idle()], false, &[TextKey::Enter]);
+            assert_eq!(screen.version, 1);
+            assert_eq!(clicked, events);
+            assert_eq!(events, vec![CreateEvent::Create(NewCharacter {
+                name: "Willow".into(), class, expansion: true, hardcore: false, ladder: false, rotw: false,
+            })]);
+            run(&mut screen, &mut st, &click(base), false, &[]);
+            assert_eq!((screen.class, screen.version), (Some(1), 1));
+            run(&mut screen, &mut st, &click(field.center()), false, &[]);
+            run(&mut screen, &mut st, &click(classic), false, &[]);
+            assert_eq!((screen.class, screen.version), (Some(1), 0));
         }
     }
 

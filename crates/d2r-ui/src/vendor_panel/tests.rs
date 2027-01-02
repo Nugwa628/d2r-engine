@@ -565,3 +565,133 @@ fn installed_classic_vendor_layout_loads_grid_bg_tabs_buttons_and_dc6_sheets() {
         assert!(assets.sheet_for(mode, s).is_some(), "installed classic DC6 {s}");
     }
 }
+
+#[test]
+#[ignore = "requires installed D2R game files"]
+fn installed_grid_release_belongs_to_the_pressed_gesture() {
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let layout = VendorLayout::load(&assets).unwrap();
+    let grid = ScreenGrid::new(&layout.grid, layout.transform([3840., 2160.]), SERVER_GRID);
+    let cell = grid.area(0, 0, [1, 1]);
+    let inside = [cell.x + cell.w / 2., cell.y + cell.h / 2.];
+    let outside = [3800., 2000.];
+    let frame = VendorFrame {
+        mode: VendorMode::Trade, title: None, store: &STORE[..1], grid: SERVER_GRID,
+        gold_bank: None, available: None, repair_all_cost: None, inventory: None,
+    };
+    let mut panel = VendorPanel::default();
+    panel.set_open(true);
+    let mut state = UiState::default();
+    let capture = Some(id(&["vendor", "grid"]));
+    let ask = Some(VendorAction::BuyAsk { item_id: 10, tab: 0 });
+    let buy = Some(VendorAction::Buy { item_id: 10, tab: 0 });
+    let press = Input { cursor: inside, pressed: true, down: true, ..Input::default() };
+    let overlap = Input { released: true, ..press.clone() };
+    let release = Input { cursor: inside, released: true, ..Input::default() };
+    let idle = Input { cursor: inside, ..Input::default() };
+    let held_outside = Input { cursor: outside, down: true, ..Input::default() };
+    let mut draw = |input: &Input, stale, right, blocked| {
+        let mut ui = Ui::new(&assets, &mut fonts, input, &mut state, 3840, 2160);
+        panel.block_input(blocked);
+        let buttons = VendorInput { secondary_pressed: right, ctrl: false };
+        let action = if stale {
+            panel.draw_with_grid_release_guard(&mut ui, &layout, &frame, buttons, true)
+        } else {
+            panel.draw(&mut ui, &layout, &frame, buttons)
+        };
+        assert_eq!(ui.input.released, input.released);
+        (action, ui.st.active)
+    };
+    for end in [outside, inside] {
+        assert_eq!(draw(&press, false, false, false), (None, capture));
+        assert_eq!(draw(&overlap, true, false, false), (None, capture));
+        assert_eq!(draw(&held_outside, false, false, false), (None, capture));
+        assert_eq!(draw(&Input { cursor: end, ..release.clone() }, false, false, false), (if end == inside { ask } else { None }, None));
+        assert_eq!(draw(&idle, false, false, false), (None, None));
+    }
+    assert_eq!(draw(&press, false, false, false), (None, capture));
+    assert_eq!(draw(&Input { cursor: outside, ..overlap.clone() }, true, false, false), (None, None));
+    assert_eq!(draw(&release, false, false, false), (None, None));
+    assert_eq!(draw(&overlap, true, false, true), (None, None));
+    // Focus can leave and return without an idle draw. The old release is
+    // discarded and this outside press must not inherit the grid capture.
+    assert_eq!(draw(&overlap, true, false, false), (None, capture));
+    assert_eq!(draw(&Input { cursor: outside, ..press.clone() }, false, false, false), (None, None));
+    assert_eq!(draw(&release, false, false, false), (None, None));
+    assert_eq!(draw(&press, false, false, false), (None, capture));
+    assert_eq!(draw(&release, false, false, false), (ask, None));
+
+    // Same button flags, but an older queued tap really did finish.
+    assert_eq!(draw(&overlap, false, false, false), (ask, None));
+    assert_eq!(draw(&Input { down: false, ..overlap.clone() }, false, false, false), (ask, None));
+    assert_eq!(draw(&press, false, false, false), (None, capture));
+    assert_eq!(draw(&release, false, true, false), (buy, None));
+    assert_eq!(draw(&idle, false, true, false), (buy, None));
+
+    // An unrelated widget still sees the raw release and keeps its capture
+    // until it processes the frame itself.
+    let other = id(&["other"]);
+    state.active = Some(other);
+    let miss = Input { cursor: outside, ..overlap };
+    let mut ui = Ui::new(&assets, &mut fonts, &miss, &mut state, 3840, 2160);
+    assert_eq!(panel.draw_with_grid_release_guard(&mut ui, &layout, &frame, VendorInput::default(), true), None);
+    assert_eq!(ui.st.active, Some(other));
+    assert!(ui.interact(other, crate::draw::Rect::new(3790., 1990., 20., 20.), true).clicked);
+    assert_eq!(ui.st.active, None);
+}
+
+#[test]
+#[ignore = "requires installed D2R UI assets"]
+fn installed_ctrl_sale_waits_for_its_own_release() {
+    use crate::inventory::Variant;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let layout = VendorLayout::load(&assets).unwrap();
+    let bag = InventoryLayout::load(&assets, Variant::Expansion).unwrap();
+    let grid = ScreenGrid::new(&bag.grid, bag.transform([3840., 2160.]), [10, 4]);
+    let center = |col, row| {
+        let r = grid.area(col, row, [1, 1]);
+        [r.x + r.w * 0.5, r.y + r.h * 0.5]
+    };
+    let (a, b, tail, empty) = (center(3, 1), center(4, 1), center(4, 2), center(2, 1));
+    let items = [item(7, 3, 1, [1, 1]), item(8, 4, 1, [1, 2])];
+    let inv = Inventory { size: [10, 4], equipment: &[], items: &items };
+    let sell = Some(VendorAction::Sell { item_id: 8, from: Location::Bag { column: 4, row: 1 } });
+    for mode in [VendorMode::Trade, VendorMode::Repair] {
+        let frame = VendorFrame {
+            mode, title: None, store: &[], grid: SERVER_GRID,
+            gold_bank: None, available: None, repair_all_cost: None, inventory: Some((&bag, &inv)),
+        };
+        let mut panel = VendorPanel::default();
+        panel.set_open(true);
+        let mut state = UiState::default();
+        let mut draw = |cursor, pressed, released, down, stale| {
+            let input = Input { cursor, pressed, released, down, ..Input::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 3840, 2160);
+            let buttons = VendorInput { ctrl: true, secondary_pressed: false };
+            let action = panel.draw_with_grid_release_guard(&mut ui, &layout, &frame, buttons, stale);
+            assert_eq!(ui.input.released, released);
+            action
+        };
+
+        // A completed queued tap owns its release even if another button press is held.
+        assert_eq!(draw(b, true, true, true, false), sell);
+        assert_eq!(draw(a, true, false, true, false), None);
+        assert_eq!(draw(b, false, true, false, false), None);
+        for (end, expected) in [(empty, None), (a, None), (tail, sell)] {
+            assert_eq!(draw(a, true, false, true, false), None);
+            // A went up and B went down between draws. B is still held.
+            assert_eq!(draw(b, true, true, true, true), None);
+            assert_eq!(draw(b, false, false, true, false), None);
+            assert_eq!(draw(end, false, true, false, false), expected);
+            assert_eq!(draw(end, false, false, false, false), None);
+        }
+    }
+}

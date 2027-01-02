@@ -26,6 +26,8 @@ use serde_json::{json, Value};
 
 /// The original game commands and key file for the standalone client (semantic lookup).
 pub mod game_keys;
+/// Key bindings of mods' commands, below the game's on the Controls page.
+pub mod mod_keys;
 
 /// Host documents: the defaults revision the document was written against (absent = 0: a full dump, every row).
 pub const DEFAULTS_REVISION: &str = "defaults_revision";
@@ -403,9 +405,9 @@ pub enum KeyRow {
     Spacer,
     /// the start of the viewer's own commands (AUTHORED heading)
     Viewer,
-    /// the heading of the mod keybinds category ([`MODS_HEADING`])
-    ModsHeading,
-    /// one mod keybind (index into [`ModBindings::specs`]), with two key cells
+    /// the name of a mod, the heading of its commands (index of its first command in [`mod_keys::active`])
+    ModName(usize),
+    /// a mod's command (index in [`mod_keys::active`]), with two key cells
     Mod(usize),
 }
 
@@ -435,14 +437,14 @@ pub fn key_rows_for(host: bool) -> Vec<KeyRow> {
     rows
 }
 
-/// [`key_rows_for`] followed by the Mods category: a spacer, [`KeyRow::ModsHeading`] and one [`KeyRow::Mod`] per
-/// registered mod keybind (`mods` of them; no category when there are none).
-pub fn key_rows_with_mods(host: bool, mods: usize) -> Vec<KeyRow> {
-    let mut rows = key_rows_for(host);
-    if mods > 0 {
-        rows.push(KeyRow::Spacer);
-        rows.push(KeyRow::ModsHeading);
-        rows.extend((0..mods).map(KeyRow::Mod));
+/// The rows of mods' commands, which follow all others.
+pub fn mod_rows(commands: &[mod_keys::ModCommand]) -> Vec<KeyRow> {
+    let mut rows = Vec::new();
+    for (i, command) in commands.iter().enumerate() {
+        if i == 0 || commands[i - 1].mod_id != command.mod_id {
+            rows.extend([KeyRow::Spacer, KeyRow::ModName(i)]);
+        }
+        rows.push(KeyRow::Mod(i));
     }
     rows
 }
@@ -2136,17 +2138,6 @@ mod tests {
                 assert_eq!(k(&i.token()), Some(*i), "token {}", i.token());
             }
         }
-    }
-
-    #[test]
-    fn mod_rows_follow_the_stock_rows_under_a_mods_heading() {
-        assert_eq!(key_rows_with_mods(false, 0), key_rows_for(false));
-        let stock = key_rows_for(true);
-        let rows = key_rows_with_mods(true, 3);
-        assert_eq!(&rows[..stock.len()], &stock[..]);
-        assert_eq!(&rows[stock.len()..], &[KeyRow::Spacer, KeyRow::ModsHeading, KeyRow::Mod(0), KeyRow::Mod(1), KeyRow::Mod(2)]);
-        assert_eq!(as_mod_row(mod_row(2)), Some(2));
-        assert_eq!(as_mod_row(COMMANDS.len() - 1), None);
     }
 
     #[test]

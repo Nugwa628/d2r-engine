@@ -87,6 +87,15 @@ fn next_height_id() -> u64 {
     NEXT_HEIGHT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A successful height recording can still be lost when a later scene pass
+/// fails before submission. Only look up the domain on the error path.
+#[inline]
+pub(crate) fn invalidate_on_frame_error<T, E>(result: &std::result::Result<T, E>, invalidate: impl FnOnce()) {
+    if result.is_err() {
+        invalidate();
+    }
+}
+
 #[derive(Default)]
 struct HeightCacheState {
     last: Option<(u64, Vec<u64>)>,
@@ -578,6 +587,23 @@ mod tests {
             let (u, v) = ((c[0] + 1.) / 2., (1. - c[1]) / 2.);
             assert!((u - uvd[0]).abs() < 1e-5 && (v - uvd[1]).abs() < 1e-5 && (c[2] - uvd[2]).abs() < 1e-6, "{p:?} -> {c:?}");
         }
+    }
+
+    #[test]
+    fn discarded_frame_forces_a_redraw_even_when_the_height_key_matches() {
+        let mut cache = HeightCacheState::default();
+        let record = |state: &mut HeightCacheState, draws: &[u64]| state.needs_record(7, draws.iter().copied(), true);
+
+        // Only the empty pass actually reached the queue. The replacement and
+        // a second use of its key were both in the abandoned encoder.
+        assert!(record(&mut cache, &[]));
+        assert!(record(&mut cache, &[3, 4]));
+        assert!(!record(&mut cache, &[3, 4]));
+        invalidate_on_frame_error(&Err::<(), _>("discard"), || cache.invalidate());
+        assert!(record(&mut cache, &[3, 4]));
+
+        invalidate_on_frame_error(&Ok::<_, ()>(()), || cache.invalidate());
+        assert!(!record(&mut cache, &[3, 4]));
     }
 
     #[test]

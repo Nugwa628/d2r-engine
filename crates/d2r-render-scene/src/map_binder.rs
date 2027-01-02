@@ -438,12 +438,13 @@ fn run_dropper_loop(
             Gate::Frame(f) => frames_done.load(std::sync::atomic::Ordering::Acquire) >= *f,
         };
         let mut poll_failed = false;
-        let mut checked_poll = idle_poll.as_mut().map(|poll| {
+        let failed = &mut poll_failed;
+        let mut checked_poll = idle_poll.as_mut().map(move |poll| {
             let poll = poll.as_mut();
             move || {
                 let res = poll();
                 if res.is_err() {
-                    poll_failed = true;
+                    *failed = true;
                 }
                 res
             }
@@ -889,6 +890,15 @@ mod dropper_idle_poll_tests {
 
     #[test]
     fn dropper_worker_survives_poll_panic_and_drains_remaining_gates() {
+        check_terminal_poll(true);
+    }
+
+    #[test]
+    fn dropper_worker_does_not_retry_plain_poll_error() {
+        check_terminal_poll(false);
+    }
+
+    fn check_terminal_poll(panic_on_poll: bool) {
         use super::{Gate, WorkerFailures, run_dropper_loop};
         use std::sync::{Arc, atomic::AtomicU64, mpsc};
 
@@ -918,7 +928,10 @@ mod dropper_idle_poll_tests {
                     Duration::from_secs(2),
                     Some(Box::new(move || {
                         polls_bg.fetch_add(1, Ordering::AcqRel);
-                        panic!("simulated wgpu poll panic");
+                        if panic_on_poll {
+                            panic!("simulated wgpu poll panic");
+                        }
+                        Err("plain poll error".to_owned())
                     })),
                     None,
                 );
@@ -931,9 +944,10 @@ mod dropper_idle_poll_tests {
         failures.join(handle);
 
         assert_eq!(dropped.load(Ordering::Acquire), 2, "both queued objects must drop cleanly");
-        assert_eq!(polls.load(Ordering::Acquire), 1, "must not re-poll after fatal poll panic");
+        assert_eq!(polls.load(Ordering::Acquire), 1, "must not re-poll after fatal poll failure");
         let err = failures.result().unwrap_err();
-        assert!(err.contains("device poll panicked: simulated wgpu poll panic"), "{err}");
+        let expected = if panic_on_poll { "device poll panicked: simulated wgpu poll panic" } else { "plain poll error" };
+        assert!(err.contains(expected), "{err}");
         assert!(!err.contains("900 dropper test panicked"), "worker thread must not unwind: {err}");
     }
 }

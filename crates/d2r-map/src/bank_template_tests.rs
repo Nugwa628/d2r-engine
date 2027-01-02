@@ -83,6 +83,17 @@ fn row_floats(b: &[u8], at: usize) -> [f32; 4] {
 
 // ------------------------------------------------------------------ no files ----
 #[test]
+fn default_pixel_spot_matrix_block_is_reserved_and_zero() {
+    let bank = template(&Feed::viewer([1., 0., 0., 0.5]));
+    let block = 20 * BLOCK..21 * BLOCK;
+    assert_eq!(row_at(1, 6, 0), block.start);
+    assert_eq!(&bank[block.clone()], &[0; BLOCK]);
+    for (range, writer) in written_elsewhere() {
+        assert!(range.end <= block.start || range.start >= block.end, "{writer}");
+    }
+}
+
+#[test]
 fn constants_and_wind_operations() {
     assert_eq!(CB10_57_BITS.map(f32::from_bits), [1.0, 1.0, 1.3f32, 1.3f32]);
     assert_eq!(wind_row([1.0, 0.0, 0.0], 0.5), [1.0, 0.0, 0.0, 0.5]);

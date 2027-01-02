@@ -52,7 +52,7 @@ d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }
 # Allows the crossing fixture to retain the authored start piece's render frame.
 hybrid-crossing-fixture = ["map-viewer", "d2r-render-skills/hybrid-crossing-fixture"]
 default = []
-# Terrain compute setups that hang on request (`D2R_COMPUTE_SETUP_FAULT`). Never in a release build.
+# Terrain compute setups that hang on request (`D2R_COMPUTE_SETUP_FAULT`). Only active with debug assertions.
 compute-setup-faults = []
 gpu = ["dep:wgpu", "dep:wgpu-hal", "d2r-render-skills/gpu"]
 vulkan = ["gpu", "d2r-render-skills/vulkan"]

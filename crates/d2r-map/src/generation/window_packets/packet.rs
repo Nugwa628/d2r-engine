@@ -1337,7 +1337,7 @@ impl WarmPool {
     }
 
     /// Runs `f(0..total)` across the bounded worker pool plus the calling thread (work-helping:
-    /// deadlock-free even under nested/concurrent callers). A task's panic reaches the caller once all tasks ended.
+    /// deadlock-free even under nested/concurrent callers).
     pub(in crate::generation) fn for_each<F>(&self, total: usize, f: F)
     where
         F: Fn(usize) + Send + Sync + 'static,
@@ -1352,9 +1352,9 @@ impl WarmPool {
         struct Batch<F> {
             next: std::sync::atomic::AtomicUsize,
             remaining: std::sync::atomic::AtomicUsize,
+            failures: std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>>,
             total: usize,
             done: (std::sync::Mutex<bool>, std::sync::Condvar),
-            panic: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>,
             f: F,
         }
         impl<F: Fn(usize)> Batch<F> {
@@ -1364,8 +1364,9 @@ impl WarmPool {
                     if i >= self.total {
                         break;
                     }
-                    if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(i))) {
-                        self.panic.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(p);
+                    // Publish failures before retiring the claim. Keep payload drops off the helper.
+                    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(i))) {
+                        self.failures.lock().unwrap_or_else(|p| p.into_inner()).push(payload);
                     }
                     if self.remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
                         let mut g = self.done.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -1378,9 +1379,9 @@ impl WarmPool {
         let batch = Arc::new(Batch {
             next: std::sync::atomic::AtomicUsize::new(0),
             remaining: std::sync::atomic::AtomicUsize::new(total),
+            failures: std::sync::Mutex::new(Vec::new()),
             total,
             done: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
-            panic: std::sync::Mutex::new(None),
             f,
         });
         let helpers = self.workers.min(total - 1);
@@ -1399,9 +1400,10 @@ impl WarmPool {
             g = batch.done.1.wait(g).unwrap_or_else(|p| p.into_inner());
         }
         drop(g);
-        let panic = batch.panic.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(p) = panic {
-            std::panic::resume_unwind(p);
+        // Match the single-item path. The source thread's join handles failed prewarming.
+        let failures = std::mem::take(&mut *batch.failures.lock().unwrap_or_else(|p| p.into_inner()));
+        if let Some(payload) = failures.into_iter().next() {
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -1746,6 +1748,126 @@ mod lightmask_tests {
 
 #[cfg(test)]
 mod at_default_tests {
+    #[test]
+    fn warm_pool_reports_helper_panic_after_draining() {
+        use std::sync::{Arc, Mutex, mpsc, atomic::{AtomicUsize, Ordering}};
+        use std::time::Duration;
+
+        // Hold the caller on index zero until the queued helper has returned.
+        let pool = super::WarmPool { workers: 1, queue: Default::default() };
+        let queue = pool.queue.clone();
+        let (ready, started) = mpsc::channel();
+        let (send, result) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let visits = Arc::new(AtomicUsize::new(0));
+        let tail = visits.clone();
+        let caller = std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pool.for_each(3, move |i| {
+                    if i == 0 {
+                        ready.send(()).unwrap();
+                        wait.lock().unwrap().recv_timeout(limit * 3).expect("helper stalled");
+                    } else if i == 1 {
+                        panic!("helper failed");
+                    } else {
+                        tail.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }));
+            send.send(outcome).unwrap();
+        });
+        started.recv_timeout(limit).unwrap();
+        let helper = queue.0.try_lock().unwrap().pop_front().unwrap();
+        let (report, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let survived = std::panic::catch_unwind(std::panic::AssertUnwindSafe(helper));
+            let _ = report.send(survived.is_ok());
+        });
+        let survived = finished.recv_timeout(limit).expect("helper stranded");
+        release.send(()).unwrap();
+        let failure = result.recv_timeout(limit).expect("caller stranded").unwrap_err();
+        caller.join().unwrap();
+        assert!(survived);
+        assert_eq!(visits.load(Ordering::Relaxed), 1);
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"helper failed"));
+    }
+
+    #[test]
+    fn warm_pool_isolates_nested_panics_and_remains_reusable() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
+        // Bound the entire scenario, including nested waits and replay of queued helpers.
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            // No active helpers. Each submitter must make progress on its own batches.
+            let pool = Arc::new(super::WarmPool { workers: 1, queue: Default::default() });
+            let outer = pool.clone();
+            let inner = pool.clone();
+            let visits = Arc::new(Mutex::new(Vec::new()));
+            let log = visits.clone();
+            let (ready, started) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let wait = Arc::new(Mutex::new(wait));
+            let caller = std::thread::spawn(move || {
+                outer.for_each(2, move |i| {
+                    log.lock().unwrap().push((i, None));
+                    if i == 0 {
+                        let nested = log.clone();
+                        let ready = ready.clone();
+                        let wait = wait.clone();
+                        inner.for_each(3, move |j| {
+                            if j == 1 {
+                                ready.send(()).unwrap();
+                                wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                            }
+                            nested.lock().unwrap().push((i, Some(j)));
+                            match j {
+                                0 => panic!("first read failed"),
+                                1 => panic!("second read failed"),
+                                _ => {}
+                            }
+                        });
+                    }
+                });
+            });
+
+            // Submit while the inner batch already holds a failure. An ordinary Err is data.
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let results = Arc::new(Mutex::new(Vec::new()));
+            let output = results.clone();
+            pool.for_each(2, move |i| {
+                let value = ["missing", "7"][i].parse::<usize>().map_err(|_| "invalid");
+                output.lock().unwrap().push(value);
+            });
+            assert_eq!(*results.lock().unwrap(), [Err("invalid"), Ok(7)]);
+            release.send(()).unwrap();
+            let failure = caller.join().unwrap_err();
+            assert_eq!(failure.downcast_ref::<&str>(), Some(&"first read failed"));
+            let expected = [(0, None), (0, Some(0)), (0, Some(1)), (0, Some(2)), (1, None)];
+            assert_eq!(*visits.lock().unwrap(), expected);
+
+            let clean = visits.clone();
+            pool.for_each(2, move |i| clean.lock().unwrap().push((i + 2, None)));
+            let mut all = expected.to_vec();
+            all.extend([(2, None), (3, None)]);
+            assert_eq!(*visits.lock().unwrap(), all);
+
+            let queued = std::mem::take(&mut *pool.queue.0.lock().unwrap());
+            assert!(!queued.is_empty());
+            for helper in queued {
+                helper();
+            }
+            assert!(pool.queue.0.lock().unwrap().is_empty());
+            assert_eq!(*results.lock().unwrap(), [Err("invalid"), Ok(7)]);
+            assert_eq!(*visits.lock().unwrap(), all);
+            done.send(()).unwrap();
+        });
+        finished.recv_timeout(Duration::from_secs(15)).expect("warm pool stalled or failed");
+    }
+
     /// AT append is on by default; only `D2R_AT_IN_BANK=0` turns it off.
     #[test]
     fn alpha_threshold_default_on() {
@@ -1772,20 +1894,6 @@ mod at_default_tests {
 
     /// loadperf Report 86: bounded prewarm pool visits every index exactly once even under
     /// concurrent multi-window callers.
-    #[test]
-    fn warm_pool_task_panic_reaches_the_caller_after_all_tasks() {
-        let ran = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = ran.clone();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::warm_pool_for_each(64, move |i| {
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                assert!(i % 8 != 3, "task {i}");
-            })
-        }));
-        assert!(r.unwrap_err().downcast_ref::<String>().is_some_and(|m| m.starts_with("task ")));
-        assert_eq!(ran.load(std::sync::atomic::Ordering::Relaxed), 64);
-    }
-
     #[test]
     fn warm_pool_for_each_exact_coverage() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};

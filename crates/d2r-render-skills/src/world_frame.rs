@@ -1450,7 +1450,8 @@ pub struct ItemCast {
 
 static LOCAL_SKILL_LEVELS: std::sync::Mutex<std::collections::BTreeMap<u32, u8>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Notes the confirmed effective level (hard points + bonuses) of a local cast of `skill`.
+/// The confirmed effective level (hard points + reported bonus) of a local cast of `skill`, noted at the
+/// send. The warcry rings' do func 25 velocity adder (`cltcalc1`, Howl `ln12-par1`) reads it; None: the level-1 speed.
 pub fn note_local_skill_level(skill: u32, level: Option<u8>) {
     if let Ok(mut levels) = LOCAL_SKILL_LEVELS.lock() {
         match level {

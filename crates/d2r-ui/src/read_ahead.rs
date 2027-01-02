@@ -52,8 +52,12 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn work(&self, jobs: mpsc::Receiver<String>, read: Reader) {
+    fn work(&self, jobs: mpsc::Receiver<String>, read: Reader, owners: std::sync::Weak<OnceLock<mpsc::Sender<String>>>) {
         for key in jobs {
+            // A disconnected receiver still drains its backlog. Only handles own the send side.
+            if owners.strong_count() == 0 {
+                break;
+            }
             {
                 let mut state = self.lock();
                 if !state.queued.remove(&key) {
@@ -96,7 +100,7 @@ impl Shared {
     }
 }
 
-/// Shared handle; the worker ends when the last clone is dropped.
+/// Shared handle; after the last clone drops, the worker finishes any active read and skips the queue.
 #[derive(Clone)]
 pub(crate) struct ReadAhead {
     shared: Arc<Shared>,
@@ -122,7 +126,8 @@ impl ReadAhead {
         let read = reader()?;
         let (tx, rx) = mpsc::channel();
         let shared = self.shared.clone();
-        match std::thread::Builder::new().name("ui item read-ahead".into()).spawn(move || shared.work(rx, read)) {
+        let owners = Arc::downgrade(&self.jobs);
+        match std::thread::Builder::new().name("ui item read-ahead".into()).spawn(move || shared.work(rx, read, owners)) {
             Ok(_) => {
                 let _ = self.jobs.set(tx);
                 self.jobs.get()
@@ -252,6 +257,23 @@ mod tests {
         assert_eq!(waiter.join().unwrap(), Some(8), "being read: the draw waits for it");
         ahead.wait_idle();
         assert!(reads.try_recv().is_err(), "neither was read a second time");
+    }
+
+    #[test]
+    fn dropping_the_last_handle_cancels_only_queued_reads() {
+        use std::time::Duration;
+        let timeout = Duration::from_secs(5);
+        let first = ReadAhead::default();
+        let last = first.clone();
+        let (read, reads, release) = held_reader();
+        first.request(keys(&["a", "b", "c"]), || Some(read));
+        assert_eq!(reads.recv_timeout(timeout).unwrap(), "a.dc6");
+        drop(first);
+        release.send(()).unwrap();
+        assert_eq!(reads.recv_timeout(timeout).unwrap(), "b.dc6");
+        drop(last);
+        release.send(()).unwrap();
+        assert_eq!(reads.recv_timeout(timeout), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]

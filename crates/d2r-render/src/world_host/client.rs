@@ -1526,6 +1526,12 @@ impl WorldFrameHost for WorldScene {
         crate::map_particles::castapi::druid_state::set_local(self.local_hero.map(|h| h.player));
     }
 
+    fn break_local_particle_trails(&mut self) {
+        for effect in &mut self.scene.p_streamer.casts {
+            effect.break_local_trail();
+        }
+    }
+
     fn set_assigned_local_hero(&mut self, hero: Option<crate::world_frame::LocalHero>, owner: Option<(u32, u64)>) {
         self.set_local_hero(hero);
         if self.observe_local_body {
@@ -1733,10 +1739,9 @@ impl WorldFrameHost for WorldScene {
             return Out::Idle;
         }
         let request = self.scene.resize_request(r.generation, output, resolution_scale);
-        if r.candidate.as_ref().is_some_and(|c| c.generation != r.generation || !self.scene.ready_resize(&r.state, c)) {
-            r.candidate = None;
-        }
-        r.state.request(Some(request));
+        r.state.request_with_candidate(request, &mut r.candidate, |state, candidate| {
+            candidate.generation == request.generation && self.scene.ready_resize(state, candidate)
+        });
         if r.candidate.is_none() {
             match self.scene.poll_resize(&mut r.state) {
                 ResizePoll::Idle | ResizePoll::Pending { .. } => return Out::Pending,
@@ -2810,6 +2815,13 @@ impl WorldFrameHost for WorldScene {
 
     fn item_cast(&mut self, cast: crate::world_frame::ItemCast) -> Result<(), String> {
         let floorless_ground = self.src.as_ref().is_some_and(|s| active_floorless_ground(self.floorless_ground, &s.floor));
+        use crate::world_frame::unit_overlay::StagedOverlayOwner;
+        match cast.caster {
+            StagedOverlayOwner::Other { id, generation } if generation != 0 && self.others.iter()
+                .any(|p| p.id == id && p.generation == generation && p.corpse_of.is_none()) => {}
+            StagedOverlayOwner::Local(id) if self.local_hero.is_some_and(|hero| hero.player == id) => {}
+            _ => return Err("item effect requires a current player assignment".into()),
+        }
         let [origin, target] = [cast.origin_xz, cast.target_xz].map(|at| {
             let at = act_to_plan_hd(at, self.plan_origin_tiles);
             crate::unit_ray::feet(at, resolve_terrain_unit_ground(&self.terrain_frame, at[0], at[1], floorless_ground).unwrap_or(0.0))

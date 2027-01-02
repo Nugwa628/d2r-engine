@@ -73,9 +73,9 @@ pub fn chance_to_block(stats: BlockStats) -> i32 {
     if !stats.has_shield {
         return stats.weapon_block_pct.clamp(0, 75);
     }
-    let base = i64::from(stats.to_block) + i64::from(stats.block_factor);
+    let base = i128::from(stats.to_block) + i128::from(stats.block_factor);
     let chance = if stats.expansion {
-        base * (i64::from(stats.dexterity) - 15) / (2 * i64::from(stats.level.max(1)))
+        base * (i128::from(stats.dexterity) - 15) / (2 * i128::from(stats.level.max(1)))
     } else {
         base
     };

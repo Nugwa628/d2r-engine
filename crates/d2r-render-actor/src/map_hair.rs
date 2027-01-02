@@ -822,6 +822,23 @@ struct SharedHairMesh {
     ib: wgpu::Buffer,
     materials: Vec<wgpu::Buffer>,
 }
+/// A player look key covers mip materials but can span different mesh uploads.
+#[cfg(feature = "map-shadow")]
+pub(crate) enum HairMeshInputs<'a> {
+    MaterialsOnly(&'a [HairMesh]),
+    Fixed(&'a [HairMesh]),
+}
+
+#[cfg(feature = "map-shadow")]
+impl<'a> HairMeshInputs<'a> {
+    fn split(self) -> (&'a [HairMesh], &'a [HairMesh]) {
+        match self {
+            Self::MaterialsOnly(meshes) => (meshes, &[]),
+            Self::Fixed(meshes) => (meshes, meshes),
+        }
+    }
+}
+
 /// This structure holds the part of a hair
 /// bind that depends only on the programs, the hair meshes' materials and the reflectance DDS (stage
 /// modules, layouts, the depth/opaque/weighted pipelines, the original samplers, the reflectance volumes,
@@ -1030,6 +1047,11 @@ impl HairShared {
     }
 
     pub fn new(owner: &crate::precise_stage::PreciseOwner, root: &Path, programs: &ActorHairPrograms, meshes: &[HairMesh], reflectance: &[(String, Arc<[u8]>, &'static str)]) -> Result<Self> {
+        Self::build(owner, root, programs, HairMeshInputs::Fixed(meshes), reflectance)
+    }
+
+    pub(crate) fn build(owner: &crate::precise_stage::PreciseOwner, root: &Path, programs: &ActorHairPrograms, inputs: HairMeshInputs<'_>, reflectance: &[(String, Arc<[u8]>, &'static str)]) -> Result<Self> {
+        let (meshes, geometry) = inputs.split();
         use crate::precise_stage as ps;
         let t0 = std::time::Instant::now();
         let device = owner.device();
@@ -1132,8 +1154,8 @@ impl HairShared {
             contents: &d2r_shader::draw::uniform_bytes(0),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let shared_meshes: Vec<SharedHairMesh> = if !meshes.is_empty() && meshes.iter().all(|m| !m.raw28.is_empty() && !m.indices.is_empty()) {
-            meshes
+        let shared_meshes: Vec<SharedHairMesh> = if !geometry.is_empty() && geometry.iter().all(|m| !m.raw28.is_empty() && !m.indices.is_empty()) {
+            geometry
                 .iter()
                 .map(|m| {
                     let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1934,6 +1956,22 @@ pub fn reflectance_volume(device: &wgpu::Device, queue: &wgpu::Queue, programs: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "map-shadow")]
+    #[test]
+    fn player_materials_exclude_populated_geometry() {
+        let hair = [HairMesh {
+            sets: None, name: String::new(), raw28: vec![0; 84], indices: vec![0, 1, 2],
+            palette: vec![], groups: vec![], raw_facts: serde_json::Value::Null,
+        }];
+        let (materials, geometry) = HairMeshInputs::MaterialsOnly(&hair).split();
+        assert!(std::ptr::eq(materials, &hair[..]));
+        assert!(geometry.is_empty());
+        let (materials, geometry) = HairMeshInputs::Fixed(&hair).split();
+        assert!(std::ptr::eq(materials, &hair[..]));
+        assert!(std::ptr::eq(geometry, &hair[..]));
+    }
+
     fn repo() -> std::path::PathBuf {
         std::path::PathBuf::from(std::env::var("D2R_REPO").expect("D2R_REPO"))
     }

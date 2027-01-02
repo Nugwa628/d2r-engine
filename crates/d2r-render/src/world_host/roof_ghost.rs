@@ -1,6 +1,6 @@
 //! The passes of the original roof fade rows ([`crate::map_standard::GhostRows`]).
 //!
-//! - Fade rows 0x800000 (layer depth) and 0x1000000 (weighted colour) in one pass over the fading Standard draws, the
+//! - Fade rows 0x800000 (layer depth) and 0x1000000 (weighted colour) in one pass over fading Standard and alpha draws, the
 //!   weighted targets cleared (RT0 0, RT1 1), the layer depth a private copy of the scene depth; then the original
 //!   transparent resolve (`vs/ps_transparent_resolve`, `WeightedResolve`) into the HDR target.
 //! - Fade row 0x20000000 (ghost depth dither) inside the host ASSAO's linear-depth hook, MIN into the R32Float linear
@@ -33,14 +33,14 @@ impl Fading<'_> {
     }
 
     fn groups(&self) -> std::collections::BTreeSet<u32> {
-        let mut groups = self.alpha.map(|a| a.ghost_groups()).unwrap_or_default();
+        let mut groups = self.alpha.filter(|a| a.has_ghost()).map(|a| a.ghost_groups()).unwrap_or_default();
         #[cfg(feature = "map-scene")]
         groups.extend(self.foliage.iter().flat_map(|(w, _)| w.gpu.ghost_groups()));
         groups
     }
 
     fn record(&self, pass: &mut wgpu::RenderPass<'_>, group: u32, layer: bool) -> usize {
-        let n = self.alpha.map_or(0, |a| a.record_ghost(pass, group, layer));
+        let n = self.alpha.filter(|a| a.has_ghost()).map_or(0, |a| a.record_ghost(pass, group, layer));
         #[cfg(feature = "map-scene")]
         let n = n + self.foliage.map_or(0, |(w, s)| w.gpu.record_ghost(pass, &s.pipeline, group, layer));
         n
@@ -99,7 +99,12 @@ impl RoofGhost {
                 multiview_mask: None,
             });
             for (w, offs) in windows {
-                n += w.standard.record_ghost(&mut pass, offs, &w.groups(), &|pass, group, layer| w.record(pass, group, layer));
+                let groups = w.groups();
+                n += if groups.is_empty() {
+                    w.standard.record_ghost(&mut pass, offs)
+                } else {
+                    w.standard.record_ghost_with(&mut pass, offs, groups, |pass, group, layer| w.record(pass, group, layer))
+                };
             }
         }
         t.weighted.resolve.encode(encoder, hdr, hdr_view).map_err(|e| format!("{e:?}"))?;
@@ -112,7 +117,7 @@ impl RoofGhost {
             .filter_map(|w| {
                 let (camera, range) = (linear.camera_row, linear.range_row);
                 let standard = w.standard.stage_ghost_dither(camera, range);
-                let alpha = w.alpha.is_some_and(|a| a.stage_ghost_dither(|bank, c, r| w.standard.write_dither_banks(bank, c, r), camera, range));
+                let alpha = w.alpha.is_some_and(|a| a.stage_ghost_dither(w.standard, camera, range));
                 #[cfg(feature = "map-scene")]
                 let foliage = w.foliage.is_some_and(|(f, _)| f.gpu.stage_ghost_dither(queue, encoder, camera, range));
                 #[cfg(not(feature = "map-scene"))]

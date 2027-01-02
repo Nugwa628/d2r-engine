@@ -19,6 +19,11 @@ thread_local! {
     static IN_ASSET_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Do not enter a table snapshot recursively from its own asset callback.
+pub(crate) fn inside_asset_hook() -> bool {
+    IN_ASSET_HOOK.with(Cell::get)
+}
+
 struct ReentrancyGuard;
 
 impl ReentrancyGuard {

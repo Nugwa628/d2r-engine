@@ -273,10 +273,39 @@ mod tests {
     /// bundles cut 9: the stamped banks equal the canonical setter's, byte for byte, over many sources,
     /// frames, unit flags, light rows, both DLSS hook states (previous VP, LOD bias) and both light grids
     /// (default one cell, the game's tiles); the runtime check never trips; setter errors
-    /// (singular and nonfinite worlds) are the same. CPU only. Sets the DLSS hook globals: run with
-    /// --test-threads=1 next to other tests that read them.
+    /// (singular and nonfinite worlds) are the same. CPU only.
     #[test]
     fn bank_stamp_equals_setter() {
+        // This test mutates process-wide viewer hooks and deliberately trips the stamp
+        // fallback. Isolate the writer from every concurrent bank reader and counter.
+        let module = module_path!().split_once("::").unwrap().1;
+        let name = format!("{module}::bank_stamp_equals_setter");
+        let args = ["--exact", name.as_str(), "--test-threads=1", "--nocapture"];
+        const CHILD: &str = "D2R_TEST_BANK_STAMP_CHILD";
+        const DONE: &str = "bank stamp comparison complete";
+        if let Some(value) = std::env::var_os(CHILD) {
+            assert_eq!(value, "1");
+            assert!(std::env::args_os().skip(1).eq(args.map(std::ffi::OsString::from)));
+            compare_banks();
+            eprintln!("{DONE}");
+            return;
+        }
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(args)
+            .output()
+            .expect("run the isolated bank comparison");
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && log.lines().any(|line| line == DONE),
+            "bank comparison did not finish: {}\n{}\n{log}",
+            child.status,
+            String::from_utf8_lossy(&child.stdout),
+        );
+    }
+
+    fn compare_banks() {
         type Rows = ([u8; 144], [u8; 80], [u8; 1568]);
         let canonical = |s: &[u8], f: &AuthoredFrame, r: &Rows, unit: bool| {
             patch_bank45_numerical(s, f, &r.0, &r.1, &r.2, unit, BankInversePolicy::LegacyRock).map_err(|e| e.to_string())

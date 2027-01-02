@@ -551,26 +551,180 @@ fn upload_ring_mode(v: Option<&str>) -> bool {
 /// submitted, and it is mapped again; the map callback (after the GPU has read it) returns it.
 /// Queue order puts every chunk's copies before the window's dispatches, so the arrays the
 /// dispatches read hold the same bytes as with the whole-window buffer.
-#[derive(Default)]
-struct UploadRing {
-    free: Arc<Mutex<Vec<wgpu::Buffer>>>,
-    created: Mutex<usize>,
+struct UploadRing<B = wgpu::Buffer> {
+    free: Arc<Mutex<Vec<B>>>,
+    created: Arc<Mutex<usize>>,
 }
+
+impl<B> Default for UploadRing<B> {
+    fn default() -> Self {
+        Self { free: Default::default(), created: Default::default() }
+    }
+}
+
+impl<B> UploadRing<B> {
+    fn try_take(&self, create: impl FnOnce() -> B) -> Result<Option<B>> {
+        if let Some(b) = self.free.lock().map_err(|_| "upload ring poisoned")?.pop() {
+            return Ok(Some(b));
+        }
+        let mut n = self.created.lock().map_err(|_| "upload ring poisoned")?;
+        if *n < UPLOAD_CHUNKS {
+            *n += 1;
+            drop(n);
+            return Ok(Some(create()));
+        }
+        Ok(None)
+    }
+
+    fn remapped(&self, back: B) -> impl FnOnce(std::result::Result<(), wgpu::BufferAsyncError>) + use<B> {
+        let free = self.free.clone();
+        let created = self.created.clone();
+        move |r| {
+            if r.is_ok() {
+                if let Ok(mut f) = free.lock() {
+                    f.push(back);
+                }
+            } else {
+                // A failed map cannot return a writable chunk. Retire its reservation
+                // once, without retrying the submission or reusing the failed buffer.
+                drop(back);
+                *created.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_ring_owner_tests {
+    use super::{UPLOAD_CHUNKS, UploadRing};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn late_callbacks_only_update_the_original_pool() {
+        let old = UploadRing::default();
+        let pending = old.remapped(old.try_take(|| 41).unwrap().unwrap());
+        let success = old.remapped(old.try_take(|| 42).unwrap().unwrap());
+        let count = old.created.clone();
+        let free = old.free.clone();
+        drop(old);
+        let new = UploadRing::default();
+        let held: Vec<_> = (0..UPLOAD_CHUNKS)
+            .map(|id| new.try_take(|| id).unwrap().unwrap())
+            .collect();
+        assert_eq!(*count.lock().unwrap(), 2);
+        success(Ok(()));
+        assert_eq!(*free.lock().unwrap(), [42]);
+        assert_eq!(*count.lock().unwrap(), 2);
+        pending(Err(wgpu::BufferAsyncError));
+        assert_eq!(*count.lock().unwrap(), 1);
+        assert_eq!(*free.lock().unwrap(), [42]);
+        assert_eq!(*new.created.lock().unwrap(), held.len());
+        assert!(new.free.lock().unwrap().is_empty());
+        assert!(new.try_take(|| panic!("wrong owner")).unwrap().is_none());
+    }
+
+    #[test]
+    fn dropping_the_callback_drops_the_handle_without_retiring_the_slot() {
+        struct Witness(Arc<AtomicUsize>);
+        impl Drop for Witness {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let ring = UploadRing::default();
+        let reserve = || ring.remapped(ring.try_take(|| Witness(drops.clone())).unwrap().unwrap());
+        let abandoned = reserve();
+        let delivered = reserve();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(abandoned);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(*ring.created.lock().unwrap(), 2);
+        delivered(Err(wgpu::BufferAsyncError));
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+        assert_eq!(*ring.created.lock().unwrap(), 1);
+        assert!(ring.free.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn allocator_observes_a_reservation_and_neither_lock_is_held() {
+        let ring = UploadRing::default();
+        let got = ring.try_take(|| {
+            assert!(ring.free.try_lock().expect("free held").is_empty());
+            assert_eq!(*ring.created.try_lock().expect("counter held"), 1);
+            17
+        });
+        assert_eq!(got.unwrap(), Some(17));
+    }
+}
+
+#[cfg(test)]
+mod upload_ring_tests {
+    use super::{UPLOAD_CHUNKS, UploadRing};
+
+    #[test]
+    fn failed_remaps_allow_a_fresh_chunk_after_exhaustion() {
+        let ring = UploadRing::default();
+        let pending: Vec<_> = (0..UPLOAD_CHUNKS).map(|id| {
+            let b = ring.try_take(|| id).unwrap().unwrap();
+            ring.remapped(b)
+        }).collect();
+        assert_eq!(ring.try_take(|| panic!("still pending")).unwrap(), None);
+        for finish in pending {
+            finish(Err(wgpu::BufferAsyncError));
+        }
+        assert!(ring.free.lock().unwrap().is_empty());
+        assert_eq!(ring.try_take(|| UPLOAD_CHUNKS).unwrap(), Some(UPLOAD_CHUNKS));
+        assert_eq!(*ring.created.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn one_refusal_releases_only_its_own_slot() {
+        let ring = UploadRing::default();
+        let held: Vec<_> = (0..UPLOAD_CHUNKS).map(|id| ring.try_take(|| id).unwrap().unwrap()).collect();
+        let late = ring.remapped(held[0]);
+        ring.remapped(held[1])(Err(wgpu::BufferAsyncError));
+        assert_eq!(*ring.created.lock().unwrap(), UPLOAD_CHUNKS - 1);
+        assert_eq!(ring.try_take(|| UPLOAD_CHUNKS).unwrap(), Some(UPLOAD_CHUNKS));
+        assert_eq!(ring.try_take(|| panic!("over capacity")).unwrap(), None);
+        late(Ok(()));
+        assert_eq!(ring.try_take(|| panic!("reuse first")).unwrap(), Some(held[0]));
+        assert_eq!(ring.try_take(|| panic!("double return")).unwrap(), None);
+    }
+
+    #[test]
+    fn late_failure_cannot_release_a_replacement_rings_slot() {
+        let old = UploadRing::default();
+        let late = old.remapped(old.try_take(|| 1).unwrap().unwrap());
+        drop(old);
+        let new = UploadRing::default();
+        for id in 0..UPLOAD_CHUNKS {
+            assert_eq!(new.try_take(|| id).unwrap(), Some(id));
+        }
+        late(Err(wgpu::BufferAsyncError));
+        assert_eq!(new.try_take(|| panic!("wrong ring")).unwrap(), None);
+    }
+
+    #[test]
+    fn successful_remap_keeps_capacity_charged_and_prefers_reuse() {
+        let ring = UploadRing::default();
+        let b = ring.try_take(|| 7).unwrap().unwrap();
+        ring.remapped(b)(Ok(()));
+        assert_eq!(*ring.created.lock().unwrap(), 1);
+        assert_eq!(ring.try_take(|| panic!("unexpected allocation")).unwrap(), Some(7));
+        assert!(ring.free.lock().unwrap().is_empty());
+    }
+}
+
 impl UploadRing {
     /// A mapped chunk: a free one, a new one while fewer than [`UPLOAD_CHUNKS`] exist, else the
     /// first one the GPU returns.
     fn take(&self, d: &wgpu::Device) -> Result<wgpu::Buffer> {
         let end = Instant::now() + std::time::Duration::from_secs(120);
         loop {
-            if let Some(b) = self.free.lock().map_err(|_| "upload ring poisoned")?.pop() {
+            if let Some(b) = self.try_take(|| d.create_buffer(&wgpu::BufferDescriptor { label: Some("tc upload"), size: UPLOAD_CHUNK_BYTES, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true }))? {
                 return Ok(b);
-            }
-            {
-                let mut n = self.created.lock().map_err(|_| "upload ring poisoned")?;
-                if *n < UPLOAD_CHUNKS {
-                    *n += 1;
-                    return Ok(d.create_buffer(&wgpu::BufferDescriptor { label: Some("tc upload"), size: UPLOAD_CHUNK_BYTES, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true }));
-                }
             }
             if Instant::now() > end {
                 return Err("upload ring: no chunk returned".into());
@@ -583,16 +737,131 @@ impl UploadRing {
     fn submit(&self, q: &wgpu::Queue, b: wgpu::Buffer, enc: wgpu::CommandEncoder) -> Result<()> {
         b.unmap();
         let submission = q.submit([enc.finish()]);
-        let (free, back) = (self.free.clone(), b.clone());
-        b.slice(..).map_async(wgpu::MapMode::Write, move |r| {
-            if r.is_ok() {
-                if let Ok(mut f) = free.lock() {
-                    f.push(back);
-                }
-            }
-        });
+        b.slice(..).map_async(wgpu::MapMode::Write, self.remapped(b.clone()));
         submission.ok_or("terrain upload ring submission failed")?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod upload_ring_native_tests {
+    use super::{UPLOAD_CHUNKS, UploadRing};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    const SIZE: u64 = 64;
+
+    fn chunk(device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain upload control"),
+            size: SIZE,
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+    }
+
+    fn write(buffer: &wgpu::Buffer, value: u8) {
+        let mut view = buffer.slice(..).get_mapped_range_mut().unwrap();
+        view.copy_from_slice(&[value; SIZE as usize]);
+    }
+
+    // Exercise submit and its successful write remap twice, overwriting the same allocation.
+    fn round_trip(device: &wgpu::Device, queue: &wgpu::Queue, ring: &UploadRing, first: wgpu::Buffer) {
+        let mut source = first.clone();
+        for value in [0x35, 0xca] {
+            write(&source, value);
+            let dst = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("terrain upload readback"),
+                size: SIZE,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&source, 0, &dst, 0, SIZE);
+            ring.submit(queue, source, enc).expect("valid upload submission");
+            let (tx, rx) = mpsc::channel();
+            dst.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(Duration::from_secs(10)),
+                })
+                .expect("bounded readback poll");
+            rx.try_recv().expect("read callback missing").expect("read map failed");
+            assert_eq!(&dst.slice(..).get_mapped_range().unwrap()[..], &[value; SIZE as usize]);
+            dst.unmap();
+            assert_eq!(*ring.created.lock().unwrap(), 1);
+            assert_eq!(ring.free.lock().unwrap().len(), 1);
+            source = ring.try_take(|| panic!("expected reuse")).unwrap().expect("write remap missing");
+            assert_eq!(source, first);
+            assert!(ring.free.lock().unwrap().is_empty());
+            eprintln!("upload control verified {SIZE} bytes of {value:#04x} and reused source");
+        }
+        write(&source, 0x7e);
+        source.unmap();
+    }
+
+    #[test]
+    #[ignore = "requires a discrete Windows DX12 GPU under gpu_run"]
+    fn refused_write_maps_allow_a_fresh_writable_chunk() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = crate::block(instance.enumerate_adapters(wgpu::Backends::DX12))
+            .into_iter()
+            .find(|a| a.get_info().device_type == wgpu::DeviceType::DiscreteGpu)
+            .expect("discrete DX12 adapter");
+        eprintln!("upload control adapter {:?}", adapter.get_info());
+        let (device, queue) = crate::block(adapter.request_device(&Default::default())).unwrap();
+        let faults = Arc::new(Mutex::new(Vec::new()));
+        let errors = faults.clone();
+        device.on_uncaptured_error(Arc::new(move |e| errors.lock().unwrap().push(e.to_string())));
+        let lost = faults.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            lost.lock().unwrap().push(format!("{reason:?} {message}"));
+        });
+
+        assert_eq!(UPLOAD_CHUNKS, 3);
+        let ring = UploadRing::default();
+        let held: Vec<_> = (0..UPLOAD_CHUNKS)
+            .map(|_| ring.try_take(|| chunk(&device)).unwrap().unwrap())
+            .collect();
+        assert_eq!(*ring.created.lock().unwrap(), UPLOAD_CHUNKS);
+        assert!(ring.try_take(|| panic!("over capacity")).unwrap().is_none());
+        for (i, buffer) in held.iter().enumerate() {
+            write(buffer, i as u8);
+            // Intentionally skip unmap and submit. The public wrapper refuses inline.
+            let finish = ring.remapped(buffer.clone());
+            let (tx, rx) = mpsc::channel();
+            buffer.slice(..).map_async(wgpu::MapMode::Write, move |result| {
+                let refused = result.is_err();
+                finish(result);
+                let _ = tx.send(refused);
+            });
+            assert!(rx.try_recv().expect("expected synchronous callback"));
+            assert!(ring.free.lock().unwrap().is_empty());
+            eprintln!("refusal {i} free=0 created={}", *ring.created.lock().unwrap());
+            buffer.unmap();
+        }
+        let charged = *ring.created.lock().unwrap();
+        let fourth = ring.try_take(|| chunk(&device)).unwrap();
+        eprintln!("after refusals charged={charged} fourth={}", fourth.is_some());
+
+        // Run even when the exhausted ring returned None.
+        let control = UploadRing::default();
+        let good = control.try_take(|| chunk(&device)).unwrap().unwrap();
+        round_trip(&device, &queue, &control, good);
+        let observed = faults.lock().unwrap().clone();
+        assert!(observed.is_empty(), "{observed:?}");
+        let fresh = fourth.expect("three delivered refusals stranded the fourth checkout");
+        assert_eq!(charged, 0);
+        assert!(!held.contains(&fresh));
+        round_trip(&device, &queue, &ring, fresh);
+        let observed = faults.lock().unwrap().clone();
+        assert!(observed.is_empty(), "{observed:?}");
     }
 }
 
@@ -2045,9 +2314,42 @@ struct Samples {
 pub struct GpuTerrainCompute {
     gpus: Vec<TerrainCacheGpu>,
     busy: Mutex<Vec<usize>>,
+    panicked: std::sync::atomic::AtomicBool,
     samples: Mutex<Samples>,
     label: String,
 }
+// Producer threads catch unwinds. Retire a failed pool even if no mutex was held.
+struct DispatchGuard<'a> {
+    busy: &'a Mutex<Vec<usize>>,
+    index: usize,
+    panicked: &'a std::sync::atomic::AtomicBool,
+}
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.panicked.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Ok(mut busy) = self.busy.lock() {
+            busy[self.index] -= 1;
+        }
+    }
+}
+
+#[test]
+fn terrain_dispatch_unwind_releases_load_and_retires_pool() {
+    let busy = Mutex::new(vec![2usize]);
+    let panicked = std::sync::atomic::AtomicBool::new(false);
+    let guard = || DispatchGuard { busy: &busy, index: 0, panicked: &panicked };
+    drop(guard());
+    assert!(!panicked.load(std::sync::atomic::Ordering::Acquire));
+    assert!(std::panic::catch_unwind(|| {
+        let _active = guard();
+        panic!("dispatch failed");
+    }).is_err());
+    assert!(panicked.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(busy.lock().unwrap()[0], 0);
+}
+
 impl GpuTerrainCompute {
     pub fn new(repo: &Path) -> Result<Self> {
         Self::with_devices(repo, device_count())
@@ -2123,7 +2425,7 @@ impl GpuTerrainCompute {
             gpu.info["driver"].as_str().unwrap_or("?")
         );
         let n = gpus.len();
-        Ok(Self { gpus, busy: Mutex::new(vec![0; n]), samples: Mutex::new(Samples { per_device: vec![0; n], ..Default::default() }), label })
+        Ok(Self { gpus, busy: Mutex::new(vec![0; n]), panicked: Default::default(), samples: Mutex::new(Samples { per_device: vec![0; n], ..Default::default() }), label })
     }
     /// The producer on the scene device ([`TerrainCacheGpu::on_device`]; one device).
     /// The payload pin is checked as on the compute device ([`program`]).
@@ -2141,7 +2443,7 @@ impl GpuTerrainCompute {
             gpu.info["adapter"].as_str().unwrap_or("?"),
             gpu.info["driver"].as_str().unwrap_or("?")
         );
-        Ok(Self { gpus: vec![gpu], busy: Mutex::new(vec![0]), samples: Mutex::new(Samples { per_device: vec![0], ..Default::default() }), label })
+        Ok(Self { gpus: vec![gpu], busy: Mutex::new(vec![0]), panicked: Default::default(), samples: Mutex::new(Samples { per_device: vec![0], ..Default::default() }), label })
     }
     /// Keep the ring outputs on the device ([`ResidentRing`]); only a producer made
     /// by [`Self::on_device`] (the device that draws them).
@@ -2162,7 +2464,7 @@ impl GpuTerrainCompute {
     }
     /// Whether another world may use these devices.
     pub fn healthy(&self) -> bool {
-        !self.busy.is_poisoned() && self.gpus.iter().all(TerrainCacheGpu::healthy)
+        !self.panicked.load(std::sync::atomic::Ordering::Acquire) && !self.busy.is_poisoned() && self.gpus.iter().all(TerrainCacheGpu::healthy)
     }
     /// Validation errors of every device.
     pub fn errors(&self) -> Vec<String> {
@@ -2216,10 +2518,9 @@ impl GpuTerrainCompute {
             i
         };
         let pool_wait = t.elapsed().as_secs_f64() * 1e3;
+        let active = DispatchGuard { busy: &self.busy, index: d, panicked: &self.panicked };
         let r = self.gpus[d].compute_unhashed_named(packet, named);
-        if let Ok(mut busy) = self.busy.lock() {
-            busy[d] -= 1;
-        }
+        drop(active);
         if let Ok(run) = &r {
             let mut s = self.samples.lock().unwrap_or_else(|p| p.into_inner());
             s.calls += 1;
@@ -2240,10 +2541,9 @@ impl GpuTerrainCompute {
             i
         };
         let pool_wait = t.elapsed().as_secs_f64() * 1e3;
+        let active = DispatchGuard { busy: &self.busy, index: d, panicked: &self.panicked };
         let r = self.gpus[d].compute_ring_packet(packet, named);
-        if let Ok(mut busy) = self.busy.lock() {
-            busy[d] -= 1;
-        }
+        drop(active);
         if let Ok(run) = &r {
             let mut s = self.samples.lock().unwrap_or_else(|p| p.into_inner());
             s.calls += 1;

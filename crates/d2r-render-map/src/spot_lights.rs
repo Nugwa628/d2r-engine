@@ -24,8 +24,8 @@
 //! term). Spots count against the host light buffer ([`crate::map_lights::T8_BYTES`]); spots that do not fit are
 //! WITHHELD with a line (AUTHORED host limit).
 //!
-//! Gate: only a front-end stage enables the path ([`enable`]); every other host keeps its grid byte-identical
-//! (no spot records). `D2R_SPOTS=0` keeps the front-end stage without spots.
+//! Front-end stages use enable() and keep their casters private. Gameplay packs nearby
+//! plain spots and selected world-pass casters when both spotlight switches allow it.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -634,6 +634,37 @@ mod tests {
         let mc = m.shadow_clip().unwrap();
         let h: [f32; 4] = std::array::from_fn(|c| 3. * mc[c] + 2. * mc[4 + c] + 3. * mc[8 + c] + mc[12 + c]);
         assert!((h[2] / h[3] - 0.5).abs() < 1e-5, "{h:?}");
+    }
+
+    #[test]
+    fn only_world_pass_casters_join_the_shared_world_grid() {
+        let Spot::Admit(plain) = spot("lamp", &comp(50., 50., false), &world([1.; 3], [0., -1., 0.])) else { panic!() };
+        let mut sources = crate::map_lights::MapLightSources::default();
+        sources.spots.insert(1, vec![plain.clone(), WorldSpotLight { slot: Some(0), ..plain.clone() }]);
+        sources.world_casters.push(WorldSpotLight { slot: Some(2), ..plain.clone() });
+        let world_grid = sources.pack(&IDENT).unwrap();
+        let mut expected = crate::map_lights::pack(&[], None, &IDENT).unwrap();
+        insert(&mut expected, &[plain], &IDENT).unwrap();
+        let switch = |key: &str| std::env::var(key).unwrap_or_else(|_| "1".into());
+        let global = switch("D2R_SPOTS");
+        let world = switch("D2R_WORLD_SPOTS");
+        let enabled = global.trim() != "0" && world.trim() != "0";
+        eprintln!("D2R_SPOTS={global:?} D2R_WORLD_SPOTS={world:?} enabled={enabled}");
+        assert_eq!(world_spots_on(), enabled);
+        let empty = crate::map_lights::pack(&[], None, &IDENT).unwrap();
+        if enabled {
+            assert_eq!(world_grid.spots(), 2);
+            assert_eq!(&world_grid.data[32..36], &(-1i32).to_le_bytes());
+            assert_eq!(&world_grid.data[SPOT_RECORD + 32..SPOT_RECORD + 36], &2i32.to_le_bytes());
+        } else {
+            assert_eq!(world_grid, empty);
+        }
+        let selected = std::mem::take(&mut sources.world_casters);
+        let unselected = sources.pack(&IDENT).unwrap();
+        assert_eq!(&unselected, if enabled { &expected } else { &empty });
+        sources.world_casters = selected;
+        sources.active_spot_piece = Some(1);
+        assert_eq!(sources.pack(&IDENT).unwrap(), expected);
     }
 
     #[test]

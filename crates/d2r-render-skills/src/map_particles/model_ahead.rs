@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A model set, its pose variants and its material lines.
 pub type Set = (ModelInstances, usize, Vec<String>);
@@ -144,7 +145,15 @@ pub struct MissileModels {
     pub worlds: Vec<Pair>,
     paths: Vec<String>,
     loaded: Option<u64>,
+    retry: Option<Retry>,
     job: Option<(u64, Vec<String>, Job<Load<ModelInstances>>)>,
+}
+
+struct Retry {
+    paths: Vec<String>,
+    rows: u64,
+    after: Instant,
+    delay: Duration,
 }
 
 impl MissileModels {
@@ -162,43 +171,89 @@ impl MissileModels {
     fn sync(&mut self, root: &Path, views: &Arc<AheadViews>, live: &[(String, [f32; 16])]) {
         loop {
             let missing = live.iter().any(|(p, _)| !self.paths.contains(p));
-            if let Some((_, _, job)) = &self.job {
-                if !missing && !job.is_finished() {
+            if self.job.is_some() {
+                if !self.adopt_pending(missing) {
                     return;
                 }
-                let Some((rows, paths, job)) = self.job.take() else { return };
-                self.adopt(rows, paths, finish(job));
                 continue;
             }
             let rows = mm::rows_generation();
-            if self.loaded == Some(rows) {
-                return;
-            }
-            let paths = mm::model_paths();
-            if paths == self.paths {
-                self.loaded = Some(rows);
-                return;
-            }
+            let Some(paths) = self.next_paths(rows, Instant::now(), mm::model_paths) else { return };
             let (at, list) = (root.to_path_buf(), paths.clone());
             match spawn("missiles".into(), views, move || load_missiles(&at, &list), |m| m) {
                 Ok(job) => self.job = Some((rows, paths, job)),
                 Err(_) if missing => {
                     let loaded = load_missiles(root, &paths);
-                    self.adopt(rows, paths, loaded);
+                    if !self.adopt(rows, paths, loaded) {
+                        return;
+                    }
                 }
                 Err(_) => return,
             }
         }
     }
 
-    fn adopt(&mut self, rows: u64, paths: Vec<String>, loaded: Load<ModelInstances>) {
+    fn next_paths(&mut self, rows: u64, now: Instant, snapshot: impl FnOnce() -> Vec<String>) -> Option<Vec<String>> {
+        if !self.due(rows, now) {
+            return None;
+        }
+        let paths = snapshot();
+        if paths == self.paths {
+            self.mark_loaded(rows);
+            return None;
+        }
+        // The registry can republish the same sorted paths under a new generation.
+        // Reuse its cooldown but allow genuinely different assets immediately.
+        if let Some(retry) = &mut self.retry {
+            if retry.paths == paths {
+                retry.rows = rows;
+                if now < retry.after {
+                    return None;
+                }
+            }
+        }
+        Some(paths)
+    }
+
+    fn due(&self, rows: u64, now: Instant) -> bool {
+        self.loaded != Some(rows) && self.retry.as_ref().is_none_or(|r| r.rows != rows || now >= r.after)
+    }
+
+    fn defer(&mut self, rows: u64, paths: Vec<String>, now: Instant) {
+        let delay = match &self.retry {
+            Some(r) if r.paths == paths => (r.delay * 2).min(Duration::from_secs(120)),
+            _ => Duration::from_secs(5),
+        };
+        self.retry = Some(Retry { rows, paths, after: now + delay, delay });
+    }
+
+    fn mark_loaded(&mut self, rows: u64) {
         self.loaded = Some(rows);
+        self.retry = None;
+    }
+
+    // Only a successful adoption can require another pass for rows added during the load.
+    fn adopt_pending(&mut self, missing: bool) -> bool {
+        if !missing && self.job.as_ref().is_some_and(|(_, _, job)| !job.is_finished()) {
+            return false;
+        }
+        let Some((rows, paths, job)) = self.job.take() else { return false };
+        self.adopt(rows, paths, finish(job))
+    }
+
+    fn adopt(&mut self, rows: u64, paths: Vec<String>, loaded: Load<ModelInstances>) -> bool {
         match loaded {
             Ok(m) => {
                 println!("906 monfx model missiles: {} shared models {paths:?}", paths.len());
                 (self.models, self.paths) = (Some(m), paths);
+                self.mark_loaded(rows);
+                true
             }
-            Err(e) => println!("906 monfx model missiles WITHHELD ({e})"),
+            Err(e) => {
+                println!("906 monfx model missiles WITHHELD ({e})");
+                self.defer(rows, paths, Instant::now());
+                false
+            }
         }
     }
 }
@@ -206,6 +261,102 @@ impl MissileModels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_missile_load_does_not_mark_the_generation_loaded() {
+        let mut cache = MissileModels::default();
+        let rows = 17;
+        cache.adopt(rows, vec!["arrow".into()], Err("transient read failure".into()));
+        assert!(cache.models.is_none() && cache.paths.is_empty());
+        assert_ne!(cache.loaded, Some(rows), "sync would skip this generation indefinitely");
+    }
+
+    #[test]
+    fn registration_of_the_same_paths_does_not_skip_the_retry_delay() {
+        let mut cache = MissileModels::default();
+        let same = || vec!["arrow".to_string()];
+        assert!(!cache.adopt(1, same(), Err("missing texture".into())));
+        let deadline = cache.retry.as_ref().unwrap().after;
+        let before = deadline - Duration::from_millis(1);
+        assert!(cache.next_paths(2, before, same).is_none());
+        assert!(cache.next_paths(2, before, || panic!("duplicate scan")).is_none());
+        assert_eq!(cache.next_paths(3, deadline, same), Some(same()));
+        assert!(!cache.adopt(3, same(), Err("still missing".into())));
+        assert_eq!(cache.retry.as_ref().unwrap().delay, Duration::from_secs(10));
+        let other = || vec!["bolt".to_string()];
+        assert_eq!(cache.next_paths(4, before, other), Some(other()));
+        assert!(!cache.adopt(4, other(), Err("different set".into())));
+        assert_eq!(cache.retry.as_ref().unwrap().delay, Duration::from_secs(5));
+        assert!(cache.next_paths(5, before, Vec::new).is_none());
+        assert_eq!(cache.loaded, Some(5));
+        assert!(cache.retry.is_none());
+    }
+
+    #[test]
+    fn missile_retries_are_bounded_and_scoped_to_the_failed_rows() {
+        let mut cache = MissileModels::default();
+        let mut now = Instant::now();
+        for seconds in [5, 10, 20, 40, 80, 120, 120] {
+            cache.defer(17, vec!["arrow".into()], now);
+            assert!(cache.due(18, now));
+            now += Duration::from_secs(seconds);
+            assert!(!cache.due(17, now - Duration::from_millis(1)));
+            assert!(cache.due(17, now));
+        }
+        cache.defer(18, vec!["bolt".into()], now);
+        assert!(!cache.due(18, now));
+        assert!(cache.due(18, now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn pending_missile_failure_stops_sync_and_releases_the_job_once() {
+        let mut cache = MissileModels::default();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let job = host_jobs::spawn_unowned("missile load test", move || {
+            gate.recv().unwrap();
+            Err("read failed".into())
+        }).unwrap();
+        cache.job = Some((17, vec!["arrow".into()], job));
+        assert!(!cache.adopt_pending(false));
+        assert!(cache.job.is_some() && cache.retry.is_none());
+        go.send(()).unwrap();
+        assert!(!cache.adopt_pending(true));
+        assert!(cache.job.is_none());
+        let retry = cache.retry.as_ref().unwrap();
+        assert_eq!(retry.rows, 17);
+        assert!(cache.due(18, retry.after - retry.delay));
+    }
+
+    #[test]
+    fn failed_missile_extension_keeps_the_installed_model_until_recovery() {
+        let game = d2r_assets::gamefiles::require();
+        let root = game.mirror().parent().and_then(Path::parent).unwrap();
+        let mut cache = MissileModels::default();
+        let paths = vec![BODY_LOD0.to_string()];
+        let models = load(root, BODY_LOD0).unwrap().0;
+        let id = models.instance_id;
+        assert!(cache.adopt(1, paths.clone(), Ok(models)));
+        let mut extended = paths.clone();
+        extended.push("arrow".into());
+        assert!(!cache.adopt(2, extended, Err("read failed".into())));
+        assert_eq!(cache.loaded, Some(1));
+        assert_eq!(cache.paths, paths);
+        let retained = cache.models.as_ref().unwrap();
+        assert_eq!(retained.instance_id, id);
+        assert_eq!(retained.index(BODY_LOD0), Some(0));
+        let next = cache.retry.as_ref().unwrap().after;
+        cache.defer(2, cache.retry.as_ref().unwrap().paths.clone(), next);
+        assert_eq!(cache.retry.as_ref().unwrap().delay, Duration::from_secs(10));
+        // A later registration returns to the already resident paths.
+        cache.mark_loaded(3);
+        assert!(cache.retry.is_none());
+        assert!(!cache.due(3, next));
+        assert!(!cache.adopt(4, paths.clone(), Err("read failed".into())));
+        assert_eq!(cache.retry.as_ref().unwrap().delay, Duration::from_secs(5));
+        assert!(cache.adopt(4, paths, Ok(load(root, BODY_LOD0).unwrap().0)));
+        assert_eq!(cache.loaded, Some(4));
+        assert!(cache.retry.is_none());
+    }
 
     fn job(value: u8) -> std::io::Result<Job<Load<u8>>> {
         host_jobs::spawn_unowned("model ahead test", move || Ok(value))

@@ -1795,7 +1795,7 @@ impl FrontendScene {
         let compute_ahead = fe_compute_ahead_on().then(|| super::generated::shared_lazy_compute(&root));
         let compute: Arc<dyn TerrainCompute> = match compute_ahead {
             Some(c) => c,
-            None => Arc::new(crate::terrain_cache_compute::GpuTerrainCompute::new(&root).map_err(|e| e.to_string())?),
+            None => super::generated::separate_compute(&root)?,
         };
         let compute_ms = t_compute.elapsed().as_secs_f64() * 1e3;
         let defer_inputs = fe_switch_on(std::env::var("D2R_FE_DEFER_INPUTS").ok().as_deref());

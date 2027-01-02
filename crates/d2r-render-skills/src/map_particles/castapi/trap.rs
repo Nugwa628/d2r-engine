@@ -780,7 +780,13 @@ fn monster_tables(read: Read) -> Result<Arc<MonsterTables>, String> {
 /// Parses the monster attack and death tables with the cast plans, not at first use on the frame thread.
 pub(crate) fn prepare_monster_tables(read: Read) {
     if on() {
-        let _ = monster_tables(read);
+        let mut slot = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            if let Ok(tables) = MonsterTables::load(read) {
+                *slot = Some(Ok(Arc::new(tables)));
+            }
+        }
+        drop(slot);
         crate::map_particles::defenders::note_sizes(read);
     }
     super::andariel::prepare(read);
@@ -2416,6 +2422,53 @@ mod tests {
     /// The installed game files (`D2R_GAME_FILES`).
     fn read_game(rel: &str) -> Result<Vec<u8>, String> {
         d2r_assets::gamefiles::require().read_io(rel).map_err(|e| format!("{rel}: {e}"))
+    }
+
+    fn check_cast_table_lifetime(fail: bool) {
+        use crate::map_particles::cast::{EXTRACTED, preload_probe};
+        use std::path::PathBuf;
+        assert!(on());
+        assert!(MONSTER_TABLES.lock().unwrap().is_none(), "requires a fresh process");
+        let _ = d2r_assets::gamefiles::require();
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        let retained = preload_probe::build(&root, fail);
+        let prepared = MONSTER_TABLES.lock().unwrap().clone();
+        if !fail {
+            assert!(matches!(&prepared, Some(Ok(_))), "successful preload missing");
+        }
+        let count = std::cell::Cell::new(0usize);
+        let legacy = root.join(EXTRACTED);
+        let tables = monster_tables(&|rel| {
+            assert!(fail, "successful preload reread {rel}");
+            if rel == "data/global/excel/monstats.txt" {
+                count.set(count.get() + 1);
+            }
+            d2r_assets::gamefiles::read_under(&legacy, rel).map_err(|e| format!("{rel}: {e}"))
+        }).expect("first demand after cast setup must recover");
+        if fail {
+            assert!(prepared.is_none(), "speculative failure occupied the slot");
+            assert_eq!(count.get(), 1);
+        } else {
+            assert!(Arc::ptr_eq(&prepared.unwrap().unwrap(), &tables));
+        }
+        assert!(!tables.monstats.is_empty() && !tables.skills.is_empty());
+        let row = retained.rows.iter().find(|r| !retained.get(r, "Missile").is_empty()).unwrap();
+        let name = retained.get(row, "Missile").to_ascii_lowercase();
+        assert!(tables.missiles.contains_key(&name));
+        let cached = monster_tables(&|_| panic!("second demand reread")).unwrap();
+        assert!(Arc::ptr_eq(&tables, &cached));
+    }
+
+    #[test]
+    #[ignore = "installed cast setup, fresh process"]
+    fn failed_cast_preload_recovers_after_shared_tables_retire() {
+        check_cast_table_lifetime(true);
+    }
+
+    #[test]
+    #[ignore = "installed cast setup, fresh process"]
+    fn successful_cast_preload_survives_shared_table_retirement() {
+        check_cast_table_lifetime(false);
     }
 
     #[test]

@@ -398,6 +398,11 @@ impl GameKeys {
         self.by_id.values().any(|pair| pair.contains(&Some(input)))
     }
 
+    /// Every key in use with its key file command id, also of ids without a [`GameCommand`].
+    pub fn bound(&self) -> impl Iterator<Item = (u32, Input)> + '_ {
+        self.by_id.iter().flat_map(|(id, pair)| pair.iter().flatten().map(|i| (*id, *i)))
+    }
+
     /// The keys of a command [Key 1, Key 2].
     pub fn inputs(&self, c: GameCommand) -> [Option<Input>; 2] {
         c.id().and_then(|id| self.by_id.get(&id).copied()).unwrap_or([None, None])

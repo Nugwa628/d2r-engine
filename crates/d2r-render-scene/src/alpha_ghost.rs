@@ -1,212 +1,224 @@
-//! Smooth roof-fade rows (layer depth, weighted colour, ghost depth dither) for AlphaThreshold roof/wall parts.
-use crate::alpha_threshold as at;
-use crate::map_alpha_threshold::{
-    AlphaThresholdWindow, DrawGpu, PassGpu, PassKind, Source, pass_gpu, prepare_colour_variant,
-};
-use crate::map_terrain::BANK_BYTES;
-use crate::precise_stage as ps;
-use crate::Result;
-use d2r_shader_iridia::resource_contract::CallerContract;
-use d2r_shader_iridia::{PreparedGraphics, Stage, TargetContract};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+//! Alpha-tested roof sections use the window's ordinary surface inputs, with a
+//! private material row for opacity and settling. The host owns the shared layer.
+use super::*;
+use std::collections::BTreeSet;
 
-pub struct GhostPrograms {
-    pub weighted: at::ColourPair,
-    pub dither: PreparedGraphics,
+type Values = BTreeMap<usize, (f32, f32, u32)>;
+pub(super) type Groups = (Vec<Arc<wgpu::BindGroup>>, u32);
+
+// Resource constructors report validation errors through the device, even
+// when the surrounding binder returns Ok. Resolve them before publishing a slot.
+pub(super) fn checked<T>(device: &wgpu::Device, build: impl FnOnce() -> Result<T>) -> Result<T> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let result = build();
+    if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
+        return Err(bad(format!("AlphaThreshold roof validation: {e}")));
+    }
+    result
 }
 
-const DITHER_PS_BIN: &str = "data/hd/shaders/ps_ghost_depth_dither_p.bin";
-const DITHER_PROFILE: &str = "map-alpha-threshold-ghost-dither-v1";
+pub(super) fn cache_group(group: usize, dynamic: bool, private: bool) -> bool {
+    group == 1 && dynamic && !private
+}
 
-fn pixel(
-    rel: &'static str,
-    defines: &[(&str, &str)],
-) -> std::result::Result<d2r_shader_iridia::SourceShader, String> {
-    let game = d2r_assets::gamefiles::active().ok_or("GameFiles inactive")?;
-    let raw = game.read(rel).map_err(|e| e.0)?;
+// The physical row follows successful binds, independently of mesh sort order.
+pub(super) fn bind_slot<T>(slots: &mut BTreeMap<usize, T>, mesh: usize, bind: impl FnOnce(u64) -> Result<T>) -> Result<()> {
+    need(!slots.contains_key(&mesh), "duplicate roof mesh")?;
+    let slot = bind((slots.len() * 1536) as u64)?;
+    slots.insert(mesh, slot);
+    Ok(())
+}
+
+pub(super) struct Programs {
+    pub weighted: at::ColourPair,
+    pub dither: Option<PreparedGraphics>,
+}
+
+fn pixel(path: &str, defines: &[(&str, &str)]) -> Result<d2r_shader_iridia::SourceShader> {
+    let game = d2r_assets::gamefiles::active().ok_or_else(|| bad("GameFiles inactive"))?;
+    let raw = game.read(path).map_err(|e| bad(e.0))?;
     let key = d2r_assets::shader_container::ShaderResource::parse(&raw)
         .and_then(|r| r.key(defines))
-        .map_err(|e| format!("{rel}: {}", e.0))?;
-    at::source(rel, &raw, key, Stage::Fragment)
+        .map_err(|e| bad(e.0))?;
+    at::source(path, &raw, key, Stage::Fragment).map_err(bad)
 }
 
-pub fn prepare_dither(
-    vs: &d2r_shader_iridia::SourceShader,
-    target: &TargetContract,
-) -> std::result::Result<(PreparedGraphics, CallerContract), String> {
-    let ps = pixel(DITHER_PS_BIN, &[("ALPHA_THRESHOLD", "1")])?;
-    let contract = at::contract(&ps, 1)?;
-    let pair = d2r_shader_iridia::prepare_controlled_graphics(
-        DITHER_PROFILE,
-        vs,
-        &ps,
-        &at::contract(vs, 0)?,
-        &contract,
-        &at::triangle_list(),
-        target,
-        None,
-    )
-    .map_err(|e| format!("alpha-tested ghost dither: {e}"))?;
-    pair.validate_artifact().map_err(|e| e.to_string())?;
-    Ok((pair, contract))
-}
-
-impl GhostPrograms {
-    pub(crate) fn prepare(
-        shadows_vs: &d2r_shader_iridia::SourceShader,
-        models_vs: &d2r_shader_iridia::SourceShader,
+impl Programs {
+    pub fn prepare(
+        shadows: &d2r_shader_iridia::SourceShader,
+        models: &d2r_shader_iridia::SourceShader,
         target: &TargetContract,
-    ) -> std::result::Result<Self, String> {
+        opaque: &at::ColourPair,
+    ) -> Result<Self> {
         let ps = pixel(at::COLOUR_PS_BIN, &[("ALPHA_THRESHOLD", "1"), ("ALPHA_BLEND", "1")])?;
-        let (weighted, notes) = prepare_colour_variant(
-            models_vs,
-            &ps,
-            target,
-            at::ColourVariant { decals: true, shadows: true },
-            "AlphaThreshold fade colour",
+        // Match the effective opaque projection, including any receiver fallback.
+        let variant = at::ColourVariant {
+            decals: !opaque.null_images.contains(&30),
+            shadows: shadow_receiver_pair(&opaque.null_images),
+        };
+        let weighted = at::prepare_colour_variant(models, &ps, target, variant).map_err(bad)?;
+        need(
+            weighted.null_images == opaque.null_images,
+            "roof colour projection differs from opaque",
         )?;
-        notes.iter().for_each(|n| println!("906 {n}"));
-        weighted.pair.validate_artifact().map_err(|e| e.to_string())?;
-        Ok(Self { weighted, dither: prepare_dither(shadows_vs, target)?.0 })
+        weighted.pair.validate_artifact().map_err(bad)?;
+        let prepare_dither = || -> Result<PreparedGraphics> {
+            let ps = pixel("data/hd/shaders/ps_ghost_depth_dither_p.bin", &[("ALPHA_THRESHOLD", "1")])?;
+            let pair = d2r_shader_iridia::prepare_controlled_graphics(
+                "map-alpha-threshold-ghost-dither-v1",
+                shadows,
+                &ps,
+                &at::contract(shadows, 0).map_err(bad)?,
+                &at::contract(&ps, 1).map_err(bad)?,
+                &at::triangle_list(),
+                target,
+                None,
+            )
+            .map_err(bad)?;
+            pair.validate_artifact().map_err(bad)?;
+            Ok(pair)
+        };
+        let dither = prepare_dither()
+            .map_err(|e| eprintln!("AlphaThreshold roof dither withheld: {e}"))
+            .ok();
+        Ok(Self { weighted, dither })
     }
 }
 
-pub(crate) struct GhostPipes {
-    pub depth: PassGpu,
+pub(super) struct Pipes {
+    depth: PassGpu,
     pub weighted: PassGpu,
     pub dither: Option<PassGpu>,
 }
-
-impl GhostPipes {
-    pub fn new(
-        owner: &ps::PreciseOwner,
-        prepass: &PreparedGraphics,
-        p: &GhostPrograms,
-    ) -> Result<Self> {
-        Ok(Self {
-            depth: pass_gpu(
-                owner,
-                prepass,
-                &[],
-                PassKind::GhostDepth,
-                "AlphaThreshold layer depth (fade row 0x800000)",
-            )?,
-            weighted: pass_gpu(
-                owner,
-                &p.weighted.pair,
-                &p.weighted.null_images,
-                PassKind::GhostWeighted,
-                "AlphaThreshold weighted colour (fade row 0x1000000)",
-            )?,
-            dither: owner
-                .device()
-                .features()
-                .contains(wgpu::Features::FLOAT32_BLENDABLE)
-                .then(|| {
-                    pass_gpu(
-                        owner,
-                        &p.dither,
-                        &[],
-                        PassKind::GhostDither,
-                        "AlphaThreshold ghost depth dither (fade row 0x20000000)",
-                    )
-                })
-                .transpose()?,
-        })
-    }
-
-    pub fn passes(&self) -> impl Iterator<Item = &PassGpu> {
-        [&self.depth, &self.weighted].into_iter().chain(&self.dither)
+impl Pipes {
+    pub fn new(owner: &ps::PreciseOwner, prepass: &PreparedGraphics, programs: &Programs, colour: &PassGpu) -> Result<Self> {
+        // The camera prepass pair still performs the cutout. Only its targets
+        // and depth state change, so the existing prepass groups are compatible.
+        let depth = pass_gpu(owner, prepass, &[], PassKind::RoofLayer, "AlphaThreshold roof layer")?;
+        let weighted = pass_gpu(
+            owner,
+            &programs.weighted.pair,
+            &programs.weighted.null_images,
+            PassKind::RoofWeighted,
+            "AlphaThreshold roof weighted",
+        )?;
+        need(
+            weighted.decals == colour.decals && weighted.shadows == colour.shadows,
+            "roof receiver mismatch",
+        )?;
+        let dither = programs
+            .dither
+            .as_ref()
+            .filter(|_| owner.device().features().contains(wgpu::Features::FLOAT32_BLENDABLE))
+            .and_then(|pair| {
+                checked(owner.device(), || pass_gpu(owner, pair, &[], PassKind::RoofDither, "AlphaThreshold roof dither"))
+                    .map_err(|e| eprintln!("AlphaThreshold roof dither withheld: {e}"))
+                    .ok()
+            });
+        Ok(Self { depth, weighted, dither })
     }
 }
 
 struct Row {
     pipelines: [wgpu::RenderPipeline; 3],
-    dyn_g0: Vec<Source>,
+    offsets: Vec<Source>,
 }
-
-impl Row {
-    fn of(p: &PassGpu) -> Self {
-        Self { pipelines: p.pipelines.clone(), dyn_g0: p.dyn_g0.clone() }
+impl From<&PassGpu> for Row {
+    fn from(pass: &PassGpu) -> Self {
+        Self {
+            pipelines: pass.pipelines.clone(),
+            offsets: pass.dyn_g0.clone(),
+        }
     }
 }
 
-pub(crate) struct Slot {
+pub(super) struct Slot {
     pub model: usize,
-    pub settling: Vec<Arc<wgpu::BindGroup>>,
-    pub weighted: Vec<Arc<wgpu::BindGroup>>,
-    pub dither: Option<Vec<Arc<wgpu::BindGroup>>>,
+    pub offset: u64,
+    pub settling: Groups,
+    pub weighted: Groups,
+    pub dither: Option<Groups>,
 }
 
-pub(crate) struct GhostWindow {
+pub(super) struct WindowRows {
     depth: Row,
     weighted: Row,
     dither: Option<Row>,
-    pub roots16: wgpu::Buffer,
-    pub dither_banks: wgpu::Buffer,
+    pub roots: wgpu::Buffer,
+    pub banks: Option<wgpu::Buffer>,
     pub slots: BTreeMap<usize, Slot>,
-    values: BTreeMap<usize, (f32, f32, u32)>,
-    written: Vec<u8>,
+    values: Values,
 }
 
-impl GhostWindow {
-    pub fn new(device: &wgpu::Device, pipes: &GhostPipes, draws: usize, groups: usize) -> Self {
-        let buffer = |label, size: usize| {
+impl WindowRows {
+    pub fn new(device: &wgpu::Device, pipes: &Pipes, count: usize, groups: usize) -> Self {
+        let buffer = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: size.max(1) as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                size: size as u64,
                 mapped_at_creation: false,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             })
         };
         Self {
-            depth: Row::of(&pipes.depth),
-            weighted: Row::of(&pipes.weighted),
-            dither: pipes.dither.as_ref().map(Row::of),
-            roots16: buffer("AlphaThreshold fading draws root 16 copies", draws * 1536),
-            dither_banks: buffer(
-                "AlphaThreshold ghost dither frame roots",
-                if pipes.dither.is_some() { groups * BANK_BYTES } else { 0 },
-            ),
+            depth: Row::from(&pipes.depth),
+            weighted: Row::from(&pipes.weighted),
+            dither: pipes.dither.as_ref().map(Row::from),
+            roots: buffer("AlphaThreshold roof materials", count * 1536),
+            banks: pipes
+                .dither
+                .as_ref()
+                .and_then(|_| {
+                    checked(device, || Ok(buffer("AlphaThreshold roof dither frames", groups.max(1) * BANK_BYTES)))
+                        .map_err(|e| eprintln!("AlphaThreshold roof dither frames withheld: {e}"))
+                        .ok()
+                }),
             slots: BTreeMap::new(),
             values: BTreeMap::new(),
-            written: vec![],
         }
     }
 }
 
-fn active(
-    values: &BTreeMap<usize, (f32, f32, u32)>,
-    has_slot: impl Fn(usize) -> bool,
-) -> BTreeMap<usize, (f32, f32, u32)> {
+fn select(values: &Values, known: impl Fn(usize) -> bool) -> Values {
     values
         .iter()
-        .filter(|(m, v)| (v.0 < 1. || v.1 < 1.) && has_slot(**m))
-        .map(|(m, v)| (*m, *v))
+        .filter_map(|(&mesh, &(fade, settle, group))| {
+            // Host has already applied the roof opacity cutoff and event mask.
+            (known(mesh) && fade > 0. && fade <= 1. && (0.0..=1.0).contains(&settle) && (fade < 1. || settle < 1.))
+                .then_some((mesh, (fade, settle, group)))
+        })
         .collect()
 }
 
+fn material(mut composed: Vec<u8>, fade: f32, settle: f32) -> Vec<u8> {
+    crate::map_standard::ghost_root16(&mut composed, fade, settle);
+    composed
+}
+
 impl AlphaThresholdWindow {
-    pub fn set_ghost(&mut self, values: &BTreeMap<usize, (f32, f32, u32)>) {
-        if let Some(g) = &mut self.ghost {
-            g.values = active(values, |m| g.slots.contains_key(&m));
+    /// Replace the previous frame, including an empty clear on loss of readiness.
+    pub fn set_ghost(&mut self, values: &BTreeMap<usize, (f32, f32, u32)>) -> bool {
+        let Some(g) = self.ghost.as_mut() else { return false };
+        let next = select(values, |m| g.slots.contains_key(&m));
+        if next == g.values {
+            return false;
+        }
+        g.values = next;
+        true
+    }
+
+    /// Compose after placement masks even when the numeric fade did not change.
+    pub fn write_ghost(&self, queue: &wgpu::Queue, standard: &StandardWindow) {
+        let Some(g) = &self.ghost else { return };
+        for (mesh, &(fade, settle, _)) in &g.values {
+            let slot = &g.slots[mesh];
+            let row = material(standard.ghost_root16_row(slot.model), fade, settle);
+            queue.write_buffer(&g.roots, slot.offset, &row);
         }
     }
 
-    pub fn write_ghost(&mut self, queue: &wgpu::Queue, root16_row: impl Fn(usize) -> Vec<u8>) {
-        let Some(g) = self.ghost.as_mut().filter(|g| !g.values.is_empty()) else { return };
-        let mut rows = Vec::with_capacity(g.slots.len() * 1536);
-        for (mesh, slot) in &g.slots {
-            let (fade, settle, _) = g.values.get(mesh).copied().unwrap_or((1., 1., 0));
-            let mut row = root16_row(slot.model);
-            crate::map_standard::ghost_root16(&mut row, fade, settle);
-            rows.extend_from_slice(&row);
-        }
-        if rows != g.written {
-            queue.write_buffer(&g.roots16, 0, &rows);
-            g.written = rows;
-        }
+    pub fn has_ghost(&self) -> bool {
+        self.ghost.as_ref().is_some_and(|g| g.values.values().any(|v| v.0 < 1.))
     }
 
     pub fn ghost_groups(&self) -> BTreeSet<u32> {
@@ -218,77 +230,71 @@ impl AlphaThresholdWindow {
             .collect()
     }
 
-    pub fn has_ghost(&self) -> bool {
-        self.ghost.as_ref().is_some_and(|g| g.values.values().any(|v| v.0 < 1.))
+    pub(super) fn settling(&self) -> bool {
+        self.ghost.as_ref().is_some_and(|g| g.values.values().any(|v| v.0 == 1.))
     }
 
-    pub(crate) fn settling(&self) -> bool {
-        self.ghost.as_ref().is_some_and(|g| g.values.values().any(|v| v.0 >= 1.))
-    }
-
-    pub(crate) fn settling_groups(&self, mesh: usize) -> Option<&[Arc<wgpu::BindGroup>]> {
-        let g = self.ghost.as_ref()?;
-        g.values.get(&mesh).filter(|v| v.0 >= 1.)?;
-        g.slots.get(&mesh).map(|s| s.settling.as_slice())
-    }
-
-    fn fading<'a>(&'a self, g: &'a GhostWindow, group: Option<u32>) -> impl Fn(&DrawGpu) -> bool + 'a {
-        move |d| {
-            g.values
-                .get(&d.mesh)
-                .is_some_and(|v| v.0 < 1. && group.is_none_or(|x| x == v.2))
+    pub(super) fn colour_groups<'a>(&'a self, d: &'a DrawGpu) -> (&'a [Arc<wgpu::BindGroup>], u32) {
+        if let Some(g) = &self.ghost {
+            if g.values.get(&d.mesh).is_some_and(|v| v.0 == 1.) {
+                let (groups, id) = &g.slots[&d.mesh].settling;
+                return (groups, *id);
+            }
         }
+        (&d.colour, d.colour_g1_id)
     }
 
+    /// For each sort group, the host records all families' layer draws before colour.
     pub fn record_ghost(&self, pass: &mut wgpu::RenderPass<'_>, group: u32, layer: bool) -> usize {
         let Some(g) = &self.ghost else { return 0 };
-        let keep = self.fading(g, Some(group));
-        if layer {
-            self.record_with(
-                pass,
-                &g.depth.pipelines,
-                &g.depth.dyn_g0,
-                None,
-                |d| Some((&d.prepass, d.prepass_g1_id)),
-                keep,
-            )
-        } else {
-            self.record_with(
-                pass,
-                &g.weighted.pipelines,
-                &g.weighted.dyn_g0,
-                None,
-                |d| g.slots.get(&d.mesh).map(|s| (s.weighted.as_slice(), 0)),
-                keep,
-            )
-        }
+        let row = if layer { &g.depth } else { &g.weighted };
+        self.record_with(
+            pass,
+            &row.pipelines,
+            &row.offsets,
+            None,
+            |d| {
+                let &(fade, _, sort) = g.values.get(&d.mesh)?;
+                if fade >= 1. || sort != group {
+                    return None;
+                }
+                if layer {
+                    Some((&d.prepass, d.prepass_g1_id))
+                } else {
+                    let (groups, id) = &g.slots[&d.mesh].weighted;
+                    Some((groups.as_slice(), *id))
+                }
+            },
+            |_| true,
+        )
     }
 
-    pub fn stage_ghost_dither(
-        &self,
-        write_banks: impl FnOnce(&wgpu::Buffer, &[u8], [f32; 4]) -> bool,
-        camera_row: &[u8],
-        range_row: [f32; 4],
-    ) -> bool {
+    pub fn stage_ghost_dither(&self, standard: &StandardWindow, camera_row: &[u8], range_row: [f32; 4]) -> bool {
         self.has_ghost()
             && self
                 .ghost
                 .as_ref()
-                .is_some_and(|g| g.dither.is_some() && write_banks(&g.dither_banks, camera_row, range_row))
+                .and_then(|g| g.banks.as_ref())
+                .is_some_and(|b| standard.write_dither_banks(b, camera_row, range_row))
     }
 
+    /// Only call after successful staging for this frame.
     pub fn record_ghost_dither(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        let Some((g, row)) = self.ghost.as_ref().and_then(|g| Some((g, g.dither.as_ref()?))) else {
-            return 0;
-        };
-        let keep = self.fading(g, None);
+        let Some(g) = &self.ghost else { return 0 };
+        let Some(row) = &g.dither else { return 0 };
         self.record_with(
             pass,
             &row.pipelines,
-            &row.dyn_g0,
+            &row.offsets,
             None,
-            |d| g.slots.get(&d.mesh).and_then(|s| s.dither.as_deref()).map(|gs| (gs, 0)),
-            keep,
+            |d| {
+                if g.values.get(&d.mesh)?.0 >= 1. {
+                    return None;
+                }
+                let (groups, id) = g.slots[&d.mesh].dither.as_ref()?;
+                Some((groups.as_slice(), *id))
+            },
+            |_| true,
         )
     }
 }
@@ -298,8 +304,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_known_draws_that_fade_or_settle_are_active() {
-        let v = BTreeMap::from([(1, (0.5, 1., 0)), (2, (1., 0.5, 0)), (3, (1., 1., 1)), (4, (0.2, 1., 1))]);
-        assert_eq!(active(&v, |m| m != 4).into_keys().collect::<Vec<_>>(), [1, 2]);
+    fn failed_roof_binding_preserves_offsets_and_ordinary_cache() {
+        let mut slots = BTreeMap::new();
+        bind_slot(&mut slots, 17, Ok).unwrap();
+        assert!(bind_slot(&mut slots, 8, |_| Err(bad("missing view"))).is_err());
+        bind_slot(&mut slots, 2, Ok).unwrap();
+        assert!(bind_slot(&mut slots, 17, Ok).is_err());
+        assert_eq!(slots, BTreeMap::from([(17, 0u64), (2, 1536)]));
+        for dynamic in [false, true] {
+            assert_eq!(cache_group(1, dynamic, false), dynamic);
+            assert!(!cache_group(1, dynamic, true));
+            assert!(!cache_group(0, dynamic, false));
+        }
+    }
+
+    #[test]
+    fn roof_slots_use_only_bound_fractional_and_settling_requests() {
+        let v = BTreeMap::from([
+            (9, (0.2, 1., 7)),
+            (4, (0.4, 1., 7)),
+            (2, (1., 0.4, 3)),
+            (3, (1., 1., 0)),
+            (11, (0., 1., 4)),
+            (12, (f32::NAN, 1., 4)),
+            (13, (0.2, f32::NAN, 4)),
+        ]);
+        assert_eq!(select(&v, |m| m != 4), BTreeMap::from([(2, (1., 0.4, 3)), (9, (0.2, 1., 7))]));
+        assert!(select(&Values::new(), |_| true).is_empty());
+    }
+
+    #[test]
+    fn private_roof_material_preserves_every_other_word() {
+        let seed: Vec<_> = (0..1536).map(|i| (i % 251) as u8).collect();
+        for (f, s) in [(0.375_f32, 1_f32), (1., 0.25)] {
+            let mut expected = seed.clone();
+            expected[312..316].copy_from_slice(&f.to_le_bytes());
+            expected[344..348].copy_from_slice(&s.to_le_bytes());
+            assert_eq!(material(seed.clone(), f, s), expected);
+        }
+    }
+
+    #[test]
+    fn installed_roof_layouts_keep_threshold_and_receiver_sources() {
+        d2r_assets::gamefiles::require();
+        let p = AlphaThresholdPrograms::prepare("vulkan").unwrap();
+        let ghost = p.ghost.as_ref().expect("roof programs");
+        assert_eq!(ghost.weighted.null_images, p.colour.null_images);
+        for (pair, nulls) in [
+            (&ghost.weighted.pair, ghost.weighted.null_images.as_slice()),
+            (ghost.dither.as_ref().expect("roof dither"), &[][..]),
+        ] {
+            let vs = ps::StagePayload::from_shader_payload(pair.vertex.payload()).unwrap();
+            let fs = ps::StagePayload::from_shader_payload(pair.fragment.payload()).unwrap();
+            raw20_attributes(&vs).unwrap();
+            let sources: Vec<_> = vs
+                .bindings()
+                .iter()
+                .chain(fs.bindings())
+                .map(|b| binding_source(b.group, b.binding, &b.kind, nulls).unwrap())
+                .collect();
+            for src in [
+                Source::BankRoot(18),
+                Source::Root16,
+                Source::Image(10),
+                Source::FrameRoot(17),
+                Source::FrameRoot(24),
+            ] {
+                assert!(sources.contains(&src), "{src:?}");
+            }
+            for src in sources {
+                if let Source::Image(t) = src {
+                    assert!(crate::map_standard::PS_IMAGES.contains(&t));
+                }
+            }
+        }
     }
 }

@@ -31,6 +31,7 @@ pub struct Caster<'a> {
     /// None: the local avatar. Some(unit id): another player's drawn unit.
     pub other: Option<u32>,
     local: bool,
+    item_skill: Option<u32>,
     peer_level: Option<u8>,
     /// Another player's unit: the clip time (s) its cast pose had reached when the effect started (the pose can join
     /// a clip that began on an earlier frame). The wall-clock release rule counts from the clip start, i.e. this much
@@ -54,6 +55,7 @@ impl<'a> Caster<'a> {
             name: entry.map_or_else(|| c.skill.to_string(), |e| e.name.clone()),
             other: None,
             local: true,
+            item_skill: None,
             peer_level: None,
             joined: 0.0,
             aim_join: None,
@@ -63,12 +65,32 @@ impl<'a> Caster<'a> {
     /// Another player's drawn unit `id` casting `skill`: its actor, its model-to-world transform (`world`, from
     /// `Others::cast_anchor`) and the clip its cast pose plays (`clip`).
     pub fn other(id: u32, actor: &'a crate::map_actor::PlayerActor, world: [f32; 16], clip: &str, skill: u32) -> Self {
-        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
+        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None }
     }
 
     /// A shape-shifted player `id` casting `skill` while drawn through `Cows` (`shapeshift`).
     pub fn shaped(id: u32, world: [f32; 16], clip: &str, clip_s: f32, yaw: f32, skill: u32) -> Self {
-        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
+        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None }
+    }
+
+    /// An item effect is already released. It has no pose, timeline or release bone.
+    pub fn item(id: u32, world: [f32; 16], yaw: f32, skill: u32, level: u32) -> Self {
+        let mut caster = Self::shaped(id, world, "", 0.0, yaw, skill);
+        caster.item_skill = Some(skill);
+        // Item confirmations carry their own rank, independent of ordinary pose metadata.
+        caster.peer_level = u8::try_from(level).ok().filter(|&level| level != 0);
+        caster.shaped_clip_s = Some(0.0);
+        caster
+    }
+
+    pub(super) fn item_release(&self) -> Option<Release> {
+        self.item_skill.map(|_| Release { time: 0.0, bone: String::new(), offset: [0.0; 3] })
+    }
+
+    pub(crate) fn with_item_rank<T>(&self, skill: u32, build: impl FnOnce(crate::map_particles::castapi::CastOwner) -> T) -> Option<T> {
+        (self.item_skill == Some(skill)).then(|| {
+            crate::classfx::war_cry_presentation::with_item_rank(skill, self.peer_level, || build(self.owner()))
+        })
     }
 
     /// Only a live negotiated session can supply the rank for this opening.
@@ -539,6 +561,35 @@ mod tests {
 
     fn sample(id: u32, generation: u32, x: f32) -> (u32, Option<u32>, [f32; 3], [f32; 16]) {
         (id, Some(generation), [x, 1., 2.], glam::Mat4::IDENTITY.to_cols_array())
+    }
+
+    #[test]
+    fn item_release_is_independent_of_the_pose() {
+        let world = glam::Mat4::IDENTITY.to_cols_array();
+        let item = Caster::item(2, world, 0.0, 48, 5);
+        assert_eq!(item.item_release().unwrap().time, 0.0);
+        assert!(item.local_player().item_release().unwrap().bone.is_empty());
+        assert!(Caster::shaped(2, world, "", 0.0, 0.0, 48).item_release().is_none());
+    }
+
+    #[test]
+    fn item_rank_restores_the_outer_scope_on_failure() {
+        use crate::classfx::war_cry_presentation::local_level;
+        let world = glam::Mat4::IDENTITY.to_cols_array();
+        let outer = Caster::item(2, world, 0.0, 48, 5);
+        let inner = Caster::item(2, world, 0.0, 48, 20);
+        assert!(outer.with_item_rank(36, |_| unreachable!()).is_none());
+        let before = local_level(48);
+        outer.with_item_rank(48, |_| {
+            assert_eq!(local_level(48), Some(5));
+            let failed = inner.with_item_rank(48, |_| {
+                assert_eq!(local_level(48), Some(20));
+                Err::<(), _>("unavailable plan")
+            });
+            assert_eq!(failed, Some(Err("unavailable plan")));
+            assert_eq!(local_level(48), Some(5));
+        }).unwrap();
+        assert_eq!(local_level(48), before);
     }
 
     #[test]

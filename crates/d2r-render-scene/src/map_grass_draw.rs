@@ -42,10 +42,9 @@ pub struct ShadowReceiver {
     pub array: wgpu::TextureView,
     pub s6: wgpu::Sampler,
 }
-/// Lighting-PS slots sampled through s6 only inside the spot-light loop, for a record whose shadow
-/// slot is in 0..4 (shader 332a05da). The shared `map_lights` grid holds no spot
-/// records (map presets carry no SpotLight component), so a typed-NULL t40 next to a bound t39 is
-/// never read; the rule below allows exactly this slot and no other.
+/// Gameplay can append selected casters to the shared grid. The default pixel bank
+/// has zero spot matrices in CB6. This exception permits a typed-NULL t40 alongside
+/// a bound t39 and does not establish which resources a draw actually samples.
 pub const SPOT_SHADOW_SLOTS: [u32; 1] = [40];
 /// s6 users that may stay typed NULL while t39 is bound to the real shadow array.
 pub fn receiver_nulls_allowed(null_slots: &[u32]) -> Result<()> {

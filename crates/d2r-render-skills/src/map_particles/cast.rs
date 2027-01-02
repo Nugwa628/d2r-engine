@@ -2066,11 +2066,69 @@ fn build_phased(cat: &mut Catalogue, repo: &Path, first: Option<(&BTreeSet<u32>,
     build_phased_mode(cat, repo, first, false)
 }
 
+#[cfg(test)]
+pub(crate) mod preload_probe {
+    use super::*;
+    use d2r_game::skills::Tsv;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static MODE: Cell<Option<bool>> = const { Cell::new(None) };
+        static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+        static WITNESS: RefCell<Option<(Tsv, crate::map_particles::shared_tsv::Rows)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn arm() {
+        FAIL_NEXT.with(|f| f.set(MODE.with(|m| m.get() == Some(true))));
+    }
+
+    pub(super) fn fail(path: &str) -> bool {
+        path == "data/global/excel/monstats.txt" && FAIL_NEXT.with(|f| f.replace(false))
+    }
+
+    pub(super) fn observe(read: Read) {
+        if MODE.with(|m| m.get().is_none()) {
+            return;
+        }
+        assert!(!FAIL_NEXT.with(|f| f.replace(false)), "preload skipped monstats");
+        let bytes = read(MISSILES_TXT).unwrap();
+        let rows = tsv_rows(&bytes);
+        assert!(crate::map_particles::shared_tsv::Rows::ptr_eq(&rows, &tsv_rows(&bytes)));
+        WITNESS.with(|w| w.replace(Some((Tsv::parse(&bytes), rows))));
+    }
+
+    pub(crate) fn build(repo: &Path, fail: bool) -> Arc<Tsv> {
+        assert!(cast_plan_memo_on());
+        assert!(crate::prepared::packaging::direct::direct_pvm_on());
+        MODE.with(|m| assert!(m.replace(Some(fail)).is_none()));
+        let mut cat = Catalogue { effects: BTreeMap::new() };
+        let pending = Pending::build(&mut cat, repo).expect("installed cast setup");
+        MODE.with(|m| m.set(None));
+        assert!(pending.castable() > 0);
+        let retained = pending.0.missiles.as_ref().expect("cast missile table").clone();
+        let (shared, rows) = WITNESS.with(|w| w.take()).expect("cast preload boundary");
+        assert!(Tsv::ptr_eq(&shared, &retained), "cast did not retain the shared parse");
+        let bytes = d2r_assets::gamefiles::read_under(&repo.join(EXTRACTED), MISSILES_TXT).unwrap();
+        let fresh = Tsv::parse(&bytes);
+        let parsed = tsv_rows(&bytes);
+        assert!(!Tsv::ptr_eq(&fresh, &retained), "game TSV scope still active");
+        assert!(!crate::map_particles::shared_tsv::Rows::ptr_eq(&rows, &parsed), "particle TSV scope still active");
+        assert!(!rows.is_empty() && rows == parsed);
+        assert!(!retained.rows.is_empty());
+        assert_eq!(retained.rows, fresh.rows);
+        retained
+    }
+}
+
 fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u32>, Deliver<'_>)>, lazy_direct: bool) -> Option<State> {
     let legacy = repo.join(EXTRACTED);
     let memo_on = cast_plan_memo_on();
     let read_memo = std::sync::RwLock::new(std::collections::HashMap::<String, std::result::Result<Vec<u8>, String>>::new());
     let read = |rel: &str| -> std::result::Result<Vec<u8>, String> {
+        #[cfg(test)]
+        if preload_probe::fail(rel) {
+            return Err("cast preload monstats fault".into());
+        }
         if memo_on {
             if let Ok(g) = read_memo.read() {
                 if let Some(res) = g.get(rel) {
@@ -2151,10 +2209,14 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     #[cfg(feature = "map-viewer")]
     if !crate::footprint::only() { plans.extend(overlay_effects::plans(&read)); }
     drop(pack_plans);
+    #[cfg(test)]
+    preload_probe::arm();
     super::castapi::trap::prepare_monster_tables(&read);
     if !super::defenders::sizes_loaded() {
         super::defenders::note_sizes(&read);
     }
+    #[cfg(test)]
+    preload_probe::observe(&read);
     lap("monster attack tables", &mut build_timings);
     // loadperf build 58: grab shared missiles Tsv while shared_tsv/TsvScope is still active.
     let missiles = read(MISSILES_TXT).ok().map(|b| Arc::new(d2r_game::skills::Tsv::parse(&b)));
@@ -2893,6 +2955,7 @@ pub struct CastFx {
     /// Some(unit id) for an effect of another player's cast: placed at
     /// that unit's cast start, never on the local caster root (follow, warp), ended only by that unit's own recasts.
     pub(crate) other: Option<u32>,
+    local_trail: LocalTrail,
     culled: bool,
     needs_repack: bool,
     active_light_range: f32,
@@ -3037,7 +3100,50 @@ fn ticker_release(c: &PendingCast, hd_marker_s: f32, part: &crate::runcast::Part
     }
 }
 
+/// A redraw may have no simulation tick, or several ticks for the same pose.
+/// Keep a jump on each affected instance until its first destination tick.
+#[derive(Default)]
+struct LocalTrail {
+    pending: bool,
+}
+
+impl LocalTrail {
+    fn mark(&mut self, started: bool, remote: bool, follows: bool) {
+        self.pending |= started && !remote && follows;
+    }
+
+    fn take_jump(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[test]
+fn local_trail_break_is_per_effect_and_consumed_by_one_tick() {
+    let mut armor = LocalTrail::default();
+    let mut shield = LocalTrail::default();
+    for trail in [&mut armor, &mut shield] {
+        trail.mark(true, false, true);
+        trail.mark(true, false, true);
+    }
+    assert!(armor.take_jump());
+    assert!(!armor.take_jump());
+    assert!(shield.take_jump());
+    for (started, remote, follows) in [(false, false, true), (true, true, true), (true, false, false)] {
+        armor.mark(started, remote, follows);
+        assert!(!armor.take_jump());
+    }
+}
+
 impl CastFx {
+    /// A connected reassign affects only existing attachments of the local hero.
+    pub fn break_local_trail(&mut self) {
+        self.local_trail.mark(
+            self.report.live_ticks != 0,
+            self.other.is_some(),
+            self.motion.as_ref().is_some_and(|m| m.warps_with_player()),
+        );
+    }
+
     /// A cast taken from the actor side this frame (`avatars` = the caster's set, clip already started):
     /// one missile per created unit (single: 1, ring: 64), sharing the bound program.
     pub fn start(repo: &Path, catalogue: &Catalogue, avatars: &Avatars, c: &PendingCast) -> Result<Vec<Self>> {
@@ -3172,26 +3278,28 @@ impl CastFx {
         };
         // Release: the cast clip's AnimationReleasePoint (time; bone position at that time).
         let clip = caster.clip()?.ok_or_else(|| bad("cast clip UNRESOLVED (release point)"))?;
-        let class = crate::classfx::timelines(c.skill); // The class's own release points
-        let timelines = class.as_deref().or(state.timelines.as_ref()).ok_or_else(|| bad("release points WITHHELD"))?;
         let clip_s = caster.clip_duration(&clip)?;
-        let (release, release_source) = match clip_release(timelines, &clip) {
-            Ok(release) => (release, None),
-            Err(error) if retail(c.skill) && c.skill == crate::classfx::holy_bolt::ID && error.ends_with(": no AnimationReleasePoint") => {
-                let (release, source) = crate::classfx::holy_bolt::release(&clip, clip_s).ok_or_else(|| bad(error))?;
-                (release, Some(source))
+        let (release, release_source) = if let Some(release) = caster.item_release() {
+            (release, Some("confirmed item effect".to_owned()))
+        } else {
+            let class = crate::classfx::timelines(c.skill);
+            let timelines = class.as_deref().or(state.timelines.as_ref()).ok_or_else(|| bad("release points WITHHELD"))?;
+            match clip_release(timelines, &clip) {
+                Ok(release) => (release, None),
+                Err(error) if retail(c.skill) && c.skill == crate::classfx::holy_bolt::ID && error.ends_with(": no AnimationReleasePoint") => {
+                    let (release, source) = crate::classfx::holy_bolt::release(&clip, clip_s).ok_or_else(|| bad(error))?;
+                    (release, Some(source))
+                }
+                Err(error) if plan.creation == Creation::Ring && plan.track_transition.is_none() && plan.entries().iter().all(|p| p.track.is_none()) && error.ends_with(": no AnimationReleasePoint") => {
+                    let (release, source) = crate::classfx::ring_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
+                    (release, Some(source))
+                }
+                Err(error) if super::castapi::druid::registry_skill(c.skill).is_some() && error.ends_with(": no AnimationReleasePoint") => {
+                    let (release, source) = crate::classfx::state_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
+                    (release, Some(source))
+                }
+                Err(error) => return Err(bad(error)),
             }
-            Err(error) if plan.creation == Creation::Ring && plan.track_transition.is_none() && plan.entries().iter().all(|p| p.track.is_none()) && error.ends_with(": no AnimationReleasePoint") => {
-                let (release, source) = crate::classfx::ring_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
-                (release, Some(source))
-            }
-            // A Druid registry skill whose table chain builds the first missile (Arctic Blast 230, as
-            // Inferno) takes the same release as its castapi cast (sequence step / AnimData action tag).
-            Err(error) if super::castapi::druid::registry_skill(c.skill).is_some() && error.ends_with(": no AnimationReleasePoint") => {
-                let (release, source) = crate::classfx::state_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
-                (release, Some(source))
-            }
-            Err(error) => return Err(bad(error)),
         };
         // The connected Fire Bolt carries its classic SC action time. Keep the HD
         // AnimationReleasePoint for the authored bone sample below.
@@ -4028,7 +4136,7 @@ impl CastFx {
             #[cfg(feature = "map-viewer")]
             revealed_missile: None,
             standard_stage_at: None, motion: None, running_for_life: unit.running_for_life,
-            light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None, hit_end_s: None, hostile: None,
+            light: unit.light, host_ints: unit.host_ints, unit_flight: None, nova_follow: None, hit_end_s: None, hostile: None, local_trail: LocalTrail::default(),
             other: None, fire_cast: None, curse_area: None, copies: Vec::new(),
             culled: false, needs_repack: false, active_light_range, late, held_since: None, catch_up: false,
         })
@@ -4102,7 +4210,7 @@ impl CastFx {
             light: u.light,
             host_ints: u.host_ints,
             unit_flight: None,
-                nova_follow: None, hit_end_s: None, hostile: None,
+                nova_follow: None, hit_end_s: None, hostile: None, local_trail: LocalTrail::default(),
                 other: None,
             fire_cast: None,
             curse_area,
@@ -4714,8 +4822,9 @@ impl CastFx {
                     },
                 ));
             }
-            self.inst.set_teleported(warp);
-            self.inst.set_owner_teleporting(owner_teleporting);
+            let jumped = self.local_trail.take_jump();
+            self.inst.set_teleported(warp || jumped);
+            self.inst.set_owner_teleporting(owner_teleporting || jumped);
             for (name, at, v) in &self.host_ints {
                 if *at <= t {
                     self.inst.set_host_int(name, *v).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
@@ -5113,6 +5222,14 @@ pub fn wall_range_s(contact: Option<&Contact>, range_s: f32) -> f32 {
 // `caster` = the local avatar or another player's unit.
 fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissilePlan) -> Result<super::castapi::CastInput> {
     crate::classfx::double_throw::set_context_caster(caster.other);
+    if let Some(release) = caster.item_release() {
+        let yaw = caster.yaw();
+        return Ok(super::castapi::CastInput {
+            origin: c.origin, target: c.target, facing: [yaw.sin(), 0.0, yaw.cos()],
+            release, release_rel: None, clip: String::new(), clip_s: 0.0,
+            caster: plan.caster.clone(), grid: super::castapi::collision(),
+        });
+    }
     let entry_clip = caster.clip()?;
     if entry_clip.is_none() && crate::classfx::is_aura(c.skill) {
         let yaw = caster.yaw();
@@ -5281,7 +5398,7 @@ fn caster_layer(state: &mut State, plan: &MissilePlan, cp: &CasterPlan, scale: f
         light: true,
         host_ints: Vec::new(),
         unit_flight: None,
-                nova_follow: None, hit_end_s: None, hostile: None,
+                nova_follow: None, hit_end_s: None, hostile: None, local_trail: LocalTrail::default(),
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -5626,8 +5743,23 @@ fn publish_cast_life(owner: super::castapi::CastOwner, life: super::castapi::Lif
 
 fn attach_stamped_part(
     s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast,
-    mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
+    part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
 ) {
+    if let Err(e) = try_attach(s, repo, caster, c, part, now, action_stamp) {
+        println!("906 skill {} effect WITHHELD ({e})", caster.name);
+    }
+}
+
+pub fn attach_item(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast) -> std::result::Result<(), String> {
+    caster.with_item_rank(c.skill, |_| {
+        try_attach(s, repo, caster, c, crate::runcast::Part::All, clock(f64::NAN), None)
+    }).ok_or_else(|| "item effect requires a matching item caster".to_owned())?
+}
+
+fn try_attach(
+    s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast,
+    mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
+) -> std::result::Result<(), String> {
     let name = caster.name.clone();
     #[cfg(feature = "map-viewer")]
     let pending = &mut s.armageddon_pending;
@@ -5651,9 +5783,9 @@ fn attach_stamped_part(
                     println!("906 cast {name} caster overlay {} at {:?}{}", cfx.key, cfx.anchor, if cfx.report.first { format!(" facing {:?}; {}", cfx.dir, cfx.report.policies.join("; ")) } else { " (policies as the first cast)".to_string() });
                 }
                 s.casts.extend(all);
-                return;
+                return Ok(());
             }
-            let Some(fx) = all.first() else { return };
+            let Some(fx) = all.first() else { return Ok(()) };
             let n = all.len();
             if fx.report.first {
                 println!("906 cast {name} effect {} x{n} from {:?} dir {:?}; release {:?}; {}", fx.key, fx.anchor, fx.dir, fx.report.release, fx.report.policies.join("; "));
@@ -5705,8 +5837,9 @@ fn attach_stamped_part(
                 println!("906 cast {name} ends {n} running instance(s) of {other} (castapi ends_other_running)");
             }
             s.casts.extend(all);
+            Ok(())
         }
-        Err(e) => println!("906 skill {name} effect WITHHELD ({e})"),
+        Err(e) => Err(format!("skill {name}: {e}")),
     }
 }
 
@@ -9704,7 +9837,7 @@ mod shape_frame_tests {
                 light: light_range > 0.0,
                 host_ints: Vec::new(),
                 unit_flight: None,
-                nova_follow: None, hit_end_s: None, hostile: None,
+                nova_follow: None, hit_end_s: None, hostile: None, local_trail: Default::default(),
                 other: None,
                 fire_cast: None,
                 curse_area: None,

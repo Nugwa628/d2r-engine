@@ -156,7 +156,7 @@ pub fn encode<'a>(
     }
     if joined.is_some() {
         crate::weighted_frame::drawn(draws);
-    } else {
+    } else if draws > 0 {
         t.resolve.encode(encoder, hdr, hdr_view)?;
     }
     if !frame.reported.swap(true, std::sync::atomic::Ordering::Relaxed) {

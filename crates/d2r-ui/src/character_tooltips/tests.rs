@@ -22,6 +22,9 @@ fn block_chance_by_edition_and_weapon() {
     assert_eq!(chance_to_block(BlockStats { dexterity: 10, ..shield }), 0);
     assert_eq!(chance_to_block(BlockStats { expansion: false, ..shield }), 65);
     assert_eq!(chance_to_block(BlockStats { expansion: false, to_block: 70, level: 99, ..shield }), 75);
+    assert_eq!(chance_to_block(BlockStats {
+        to_block: i32::MAX, block_factor: i32::MAX, dexterity: i32::MIN, ..shield
+    }), 0);
     let claws = BlockStats { has_shield: false, weapon_block_pct: 55, ..shield };
     assert_eq!(chance_to_block(claws), 55);
     assert_eq!(chance_to_block(BlockStats { weapon_block_pct: 90, ..claws }), 75);

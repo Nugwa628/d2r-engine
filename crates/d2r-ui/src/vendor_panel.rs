@@ -702,10 +702,19 @@ impl VendorPanel {
 
     /// Draws the open panel of `layout` with this frame's published state and handles its clicks.
     pub fn draw(&mut self, ui: &mut Ui<'_>, layout: &VendorLayout, frame: &VendorFrame<'_>, input: VendorInput) -> Option<VendorAction> {
+        self.draw_with_grid_release_guard(ui, layout, frame, input, false)
+    }
+
+    /// Set `stale_release` only when the queued left press is still physically held
+    /// and the frame's release therefore belongs to a preceding gesture.
+    pub fn draw_with_grid_release_guard(
+        &mut self, ui: &mut Ui<'_>, layout: &VendorLayout, frame: &VendorFrame<'_>,
+        input: VendorInput, stale_release: bool,
+    ) -> Option<VendorAction> {
         let was = ui.blocked;
         ui.blocked |= self.blocked;
         let transform = layout.transform_for_ui(ui);
-        let action = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, input, transform));
+        let action = transform.paint(ui, |ui| self.draw_panel(ui, layout, frame, input, transform, stale_release));
         ui.blocked = was;
         if self.blocked {
             self.hovered = None;
@@ -714,7 +723,7 @@ impl VendorPanel {
         action
     }
 
-    fn draw_panel(&mut self, ui: &mut Ui<'_>, layout: &VendorLayout, frame: &VendorFrame<'_>, input: VendorInput, transform: PanelTransform) -> Option<VendorAction> {
+    fn draw_panel(&mut self, ui: &mut Ui<'_>, layout: &VendorLayout, frame: &VendorFrame<'_>, input: VendorInput, transform: PanelTransform, stale_release: bool) -> Option<VendorAction> {
         if !self.open {
             return None;
         }
@@ -723,6 +732,14 @@ impl VendorPanel {
         self.hovered_anchor = None;
         let live = !self.blocked;
 
+        // Stock and Ctrl-sale presses can both arrive with an earlier gesture's release.
+        let released = ui.input.released && !stale_release;
+        let grid_id = id(&["vendor", "grid"]);
+        // Every new press starts its own hit test. Focus loss can discard
+        // the previous release without an intervening idle frame.
+        if ui.input.pressed && ui.st.active == Some(grid_id) {
+            ui.st.active = None;
+        }
         ui.interact(id(&["vendor", "click_catcher"]), transform.rect(layout.click_catcher), true);
         if let Some(bg) = layout.background(frame.mode) {
             bg.draw(ui, transform, [1.; 4]);
@@ -868,7 +885,7 @@ impl VendorPanel {
                     self.hovered_anchor = Some((s.item.id, area));
                 }
             }
-            let grid_click = ui.interact(id(&["vendor", "grid"]), screen_grid.bounds(), true).clicked;
+            let grid_click = ui.interact_with_release(grid_id, screen_grid.bounds(), true, released).clicked;
             // The left click asks first (module note)
             if live && grid_click
                 && let Some(cell) = screen_grid.hit(ui.input.cursor)
@@ -902,7 +919,7 @@ impl VendorPanel {
                         let item_rect = bag.area(column, row, item.size);
                         self.hovered_anchor = Some((item.id, item_rect));
                         if self.takes_inventory_clicks(input)
-                            && ui.interact(id(&["vendor", "sell", "item"]) ^ u64::from(item.id), item_rect, true).clicked
+                            && ui.interact_with_release(id(&["vendor", "sell", "item"]) ^ u64::from(item.id), item_rect, true, released).clicked
                             && let Some(a) = self.sell_at(inv, cell, input)
                         {
                             action = Some(a);

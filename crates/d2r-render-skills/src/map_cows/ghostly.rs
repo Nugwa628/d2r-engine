@@ -120,6 +120,13 @@ pub(super) fn opaque_mask<'a>(appearance: &'a [(usize, u32)], covered: &[(usize,
 impl Cows {
     pub fn ghost_dither(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
         linear: crate::map_assao::LinearDepthTarget<'_>, depth: &wgpu::TextureView) {
+        self.record_ghost_dither(queue, encoder, linear, depth);
+    }
+
+    /// Return whether a pass could have written the shared linear depth, including hair.
+    pub fn record_ghost_dither(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
+        linear: crate::map_assao::LinearDepthTarget<'_>, depth: &wgpu::TextureView) -> bool {
+        let mut recorded = false;
         for kind in &self.kinds {
             for (id, unit) in &kind.cows {
                 if unit.staged.is_none() || !unit.ghost.active { continue; }
@@ -127,8 +134,10 @@ impl Cows {
                 let hair = unit.hair.as_ref().filter(|_| unit.ghost.hair_active);
                 let skip = self.appearance.skip(&kind.monstats, *id);
                 gpu.dither(hair, queue, encoder, crate::map_assao::LinearDepthTarget { ..linear }, depth, skip);
+                recorded = true;
             }
         }
+        recorded
     }
 
     pub fn ghosts_seen(&self) -> bool {

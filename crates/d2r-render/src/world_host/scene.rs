@@ -3946,6 +3946,11 @@ impl Scene {
         if r.is_err() {
             self.join_particles_latch();
         }
+        gr::height::invalidate_on_frame_error(&r, || {
+            if let Some(height) = self.grass_dom.as_ref().and_then(|domain| domain.height.as_ref()) {
+                height.invalidate();
+            }
+        });
         if belt {
             // A frame that returned before its collect: its staged copies still go ahead of the next segment.
             if let Some(e) = crate::frame_upload::take_encoder() {
@@ -5288,6 +5293,7 @@ impl Scene {
         let model_windows = drawn.iter().filter(|(k, _)| self.bound_models.contains_key(k)).count();
         let audit_pick = if model_windows > 0 { (frame % model_windows as u64) as usize } else { 0 };
         let mut model_index = 0;
+        let mut alpha_ghost_windows = Vec::new();
         let mut model_decal_windows = 0usize; // receives_decals
         let world_spot_on = self.world_spot.is_some();
         let mut std_bank_cache = sm::StandardFrameBankCache::default();
@@ -5412,6 +5418,14 @@ impl Scene {
                     | (u64::from(spot_offsets) << 3)
                     | (u64::from(m.shadow_quality().map_or(0, |q| q + 1)) << 8);
                 drawn_models.push((k.clone(), m.stage_frame_cached(&bank, &mut self.ring_m, audit, &mut std_bank_cache, bank_variant)?));
+                // Copy current root 16 after light/decal composition, including
+                // settling frames which have no fractional pass of their own.
+                if self.roof.alpha_pending(k) && let Some(a) = self.bound_alpha.get(k) {
+                    a.write_ghost(&queue, m);
+                    if a.has_ghost() {
+                        alpha_ghost_windows.push(drawn_models.len() - 1);
+                    }
+                }
                 model_decal_windows += usize::from(decal_window);
             }
         }
@@ -5572,13 +5586,12 @@ impl Scene {
             let inst = crate::map_particles::castapi::modelmissile::worlds();
             self.model_missiles.update(&self.args.root, &self.ahead_views, &inst);
             let mp::model_ahead::MissileModels { models, worlds, .. } = &mut self.model_missiles;
-            if let Some(m) = models.as_mut() {
+            if let Err(e) = crate::map_actor::ModelInstances::stage_missiles(models, |m| {
                 let env = &self.env;
                 let bank = |b: &[u8]| env.bank_unit(b, f, sm::STANDARD_UNIT_LIGHT);
-                if let Err(e) = m.stage_terrain(&device, &queue, &self.standard_pipeline, &mut self.ring_m, &bank, &self.bound_models, &self.bound, worlds) {
-                    println!("906 monfx model missiles WITHHELD ({e})");
-                    *models = None;
-                }
+                m.stage_terrain(&device, &queue, &self.standard_pipeline, &mut self.ring_m, &bank, &self.bound_models, &self.bound, worlds)
+            }) {
+                println!("906 monfx model missiles WITHHELD ({e})");
             }
         }
         let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::UnitsSkullNs, trace_start); Instant::now() };
@@ -6945,6 +6958,7 @@ impl Scene {
         }
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Assao);
         let mut assao_linear: Option<wgpu::TextureView> = None;
+        let mut monster_dither = false;
         let fading_window = |k: &str| {
             Some(super::roof_ghost::Fading {
                 standard: self.bound_models.get(k)?,
@@ -6956,21 +6970,23 @@ impl Scene {
         let has_roof_ghost = self.bound_models.keys().any(|k| fading_window(k).is_some_and(|w| w.fades()));
         self.assao.encode_with_linear_depth(&queue, &mut encoder, &f.projection, |encoder, linear| {
             assao_linear = Some(linear.view.clone());
-            super::roof_ghost::RoofGhost::dither(
-                &queue,
-                encoder,
-                self.bound_models.keys().filter_map(|k| fading_window(k).filter(|w| w.fades())),
-                &linear,
-                &self.depth_v,
-            );
+            if has_roof_ghost {
+                super::roof_ghost::RoofGhost::dither(
+                    &queue,
+                    encoder,
+                    self.bound_models.keys().filter_map(|k| fading_window(k).filter(|w| w.fades())),
+                    &linear,
+                    &self.depth_v,
+                );
+            }
             if let Some(cows) = &self.cows {
-                cows.ghost_dither(&queue, encoder, linear, &self.depth_v);
+                monster_dither = cows.record_ghost_dither(&queue, encoder, linear, &self.depth_v);
             }
         })?;
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Assao);
         bench_targets!(encoder, "assao_hdr" => &self.hdr);
         let assao_linear_usable = assao_linear.filter(|_| {
-            !has_roof_ghost && self.assao.depth_range() == Some(crate::zoom_depth::range())
+            liquid_depth_reusable(has_roof_ghost, monster_dither, self.assao.depth_range() == Some(crate::zoom_depth::range()))
         });
         let mut water_lava_linear: Option<wgpu::TextureView> = None;
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Ppr);
@@ -7015,8 +7031,17 @@ impl Scene {
                                 Ok(rows) => {
                                     let g = self.refl_gpu.as_ref().unwrap();
                                     g.write(&queue, &rows);
-                                    g.encode(&mut encoder, &self.hdr, &self.hdr_v, None)?; // HDR_PAIR FIRST FLIP (perf: target 0 is current here; later passes take hdr_now)
-                                    water_lava_linear = Some(g.linear_depth_view().clone());
+                                    match ppr_after_write(g.is_empty(), need_water_or_lava) {
+                                        PprWork::Full => {
+                                            g.encode(&mut encoder, &self.hdr, &self.hdr_v, None)?; // HDR_PAIR FIRST FLIP (perf: target 0 is current here; later passes take hdr_now)
+                                            water_lava_linear = Some(g.linear_depth_view().clone());
+                                        }
+                                        PprWork::LinearizeOnly => {
+                                            g.encode_linearize_only(&mut encoder, None);
+                                            water_lava_linear = Some(g.linear_depth_view().clone());
+                                        }
+                                        PprWork::None => {}
+                                    }
                                 }
                                 Err(e) => {
                                     self.refusals.refuse("ppr_rows", "frame", frame, &e);
@@ -8862,6 +8887,28 @@ fn ppr_skip_empty_for(v: Option<&str>) -> bool {
     !v.is_some_and(|s| s.trim() == "0")
 }
 
+fn liquid_depth_reusable(roof: bool, monster_dither: bool, matching_range: bool) -> bool {
+    !roof && !monster_dither && matching_range
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PprWork {
+    Full,
+    LinearizeOnly,
+    None,
+}
+
+// Even with the outer skip disabled, encode returns before linearizing empty rows.
+fn ppr_after_write(planes_empty: bool, need_water_or_lava: bool) -> PprWork {
+    if !planes_empty {
+        PprWork::Full
+    } else if need_water_or_lava {
+        PprWork::LinearizeOnly
+    } else {
+        PprWork::None
+    }
+}
+
 /// Decides whether the 4 full-res PPR passes can be skipped completely on this frame.
 pub fn should_skip_empty_ppr(skip_enabled: bool, planes_empty: bool, need_water_or_lava: bool, assao_linear_usable: bool) -> bool {
     skip_enabled && planes_empty && (!need_water_or_lava || assao_linear_usable)
@@ -9079,6 +9126,21 @@ pub mod pairthread_tests {
         assert_eq!(super::OTHER_FLIPS.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(super::HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(!super::super::generated::NEAR_SET_DONE.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn monster_dither_requires_fresh_liquid_depth() {
+        use super::{PprWork, liquid_depth_reusable, ppr_after_write, should_skip_empty_ppr};
+        assert!(liquid_depth_reusable(false, false, true));
+        assert!(!liquid_depth_reusable(true, false, true));
+        assert!(!liquid_depth_reusable(false, false, false));
+        let reusable = liquid_depth_reusable(false, true, true);
+        assert!(should_skip_empty_ppr(true, true, false, reusable));
+        assert!(!should_skip_empty_ppr(true, false, true, reusable));
+        assert_eq!(ppr_after_write(false, true), PprWork::Full);
+        assert!(!should_skip_empty_ppr(true, true, true, reusable),
+            "liquids must not borrow monster-dithered depth");
+        assert_eq!(ppr_after_write(true, true), PprWork::LinearizeOnly);
     }
 
     #[test]
