@@ -3604,7 +3604,7 @@ impl KindActors {
                     }
                     if let Some(skin) = cow.pose_skin.as_ref() {
                         let root0: &[u8] = match &split_root0 { Some((r0, _)) => &r0[..], None => &b[..] };
-                        self.casters.stage_unit(owner, root, &self.monstats, &self.set.casters, &self.set.hair, self.views.as_deref(),
+                        self.casters.stage_unit(owner, root, &self.monstats, &self.set, g, self.views.as_deref(),
                             &mut cow.caster, root0, skin, palettes.as_ref(), up, renderer_frame);
                     }
                 }
@@ -4686,28 +4686,27 @@ impl Cows {
     /// slice-1 pass with the frame's slice-1 `fit` (one fit per frame). `enabled`: the renderer shadow setting
     /// (setup admission). The pass pipeline is reset to `restore` after a draw. Returns the draw count.
     #[cfg(feature = "map-shadow")]
-    pub fn record_slice1(&mut self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>,
+    pub fn record_slice1(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>,
         fit: &crate::map_actor_shadow::secondary_shadow::Fit, enabled: bool, restore: &wgpu::RenderPipeline) -> usize {
         if !enabled || !crate::map_actor_shadow::unit_casters::on() {
             return 0;
         }
         let (looks, stage) = (&self.appearance, self.frame);
         let mut n = 0;
-        let mut last_pipe = usize::MAX;
         for k in &mut self.kinds {
             k.casters.begin_record();
             let Some(body) = k.casters.body_meshes() else { continue };
             let draw_meshes = k.set.caster_draw_meshes();
             debug_assert_eq!(body, draw_meshes.len());
             let default_mask = if k.body_tier == 0 { looks.default_mask(&k.monstats) } else { None };
-            for (id, c) in &k.cows {
-                let (Some(_), Some(u)) = (c.staged, c.caster.as_ref()) else { continue };
+            for (id, c) in &mut k.cows {
+                let (Some(_), Some(u)) = (c.staged, c.caster.as_mut()) else { continue };
                 if u.staged() != stage {
                     continue;
                 }
                 let mask = default_mask.map(|dm| looks.mask_for(dm, *id));
                 let hidden = |mi| unit_caster_hidden(mi, draw_meshes, mask);
-                n += k.casters.record_unit(queue, pass, fit, u, &hidden, &mut last_pipe);
+                n += k.casters.record_unit(device, queue, pass, fit, u, &hidden);
             }
         }
         if n > 0 {

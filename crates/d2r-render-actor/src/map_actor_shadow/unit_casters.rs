@@ -248,6 +248,7 @@ struct Draw {
 struct Mesh {
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
+    bones: Vec<u32>,
     bone_count: usize,
     hair: bool,
     draws: Vec<Draw>,
@@ -264,6 +265,7 @@ struct KindGpu {
     meshes: Vec<Mesh>,
     body_meshes: usize,
     palette_plan: PalettePlan,
+    hair_palette_plan: PalettePlan,
 }
 
 /// One kind's caster geometry (one copy for every unit of the kind) and its state.
@@ -302,10 +304,24 @@ impl PaletteState {
 pub struct Unit {
     cb0: wgpu::Buffer,
     palettes: Vec<wgpu::Buffer>,
+    body: Option<wgpu::Buffer>,
+    shared_body_pose: bool,
     vs: Vec<wgpu::BindGroup>,
     last_cb0: Box<[u8; 1536]>,
     palette_state: PaletteState,
     staged: u64,
+    bundle: Option<(wgpu::RenderBundle, usize, Vec<bool>)>,
+}
+
+fn merge_draws(draws: Vec<Draw>) -> Vec<Draw> {
+    let mut out: Vec<Draw> = Vec::with_capacity(draws.len());
+    for d in draws {
+        match out.last_mut() {
+            Some(l) if l.ps.is_none() && d.ps.is_none() && l.pipeline == d.pipeline && l.first + l.count == d.first => l.count += d.count,
+            _ => out.push(d),
+        }
+    }
+    out
 }
 
 impl PalettePlan {
@@ -390,6 +406,8 @@ impl Kind {
         let pack_ok = crate::palette_pack::on()
             && crate::palette_pack::ALIGN % device.limits().min_uniform_buffer_offset_alignment as usize == 0;
         let palette_plan = PalettePlan::build(&palette_inputs, pack_ok, crate::palette_pack::multipack_on())?;
+        let hair_inputs: Vec<(&[u8], &[u32])> = hair.iter().map(|m| (m.raw28.as_slice(), m.palette.as_slice())).collect();
+        let hair_palette_plan = PalettePlan::build(&hair_inputs, pack_ok, crate::palette_pack::multipack_on())?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let geometry = |raw28: &[u8], indices: &[u32]| {
             let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1208 unit caster raw28"), contents: raw28, usage: wgpu::BufferUsages::VERTEX });
@@ -429,7 +447,7 @@ impl Kind {
                     None => Draw { first: *first, count: *count, pipeline: if *double { 1 } else { 0 }, ps: None },
                 })
                 .collect();
-            meshes.push(Mesh { vb, ib, bone_count: m.palette.len(), hair, draws });
+            meshes.push(Mesh { vb, ib, bones: m.palette.clone(), bone_count: m.palette.len(), hair, draws: merge_draws(draws) });
         }
         let albedo = HAIR_MAPS.iter().find(|(s, _)| *s == 10).map(|(_, n)| *n).ok_or_else(|| bad("hair t10 map name"))?;
         for m in hair {
@@ -439,15 +457,15 @@ impl Kind {
                 let path = g.maps.get(albedo).ok_or_else(|| bad(format!("{}: hair {albedo}", m.name)))?;
                 draws.push(Draw { first: g.first_index, count: g.index_count, pipeline: 2, ps: Some(cut(&m.name, path)?) });
             }
-            meshes.push(Mesh { vb, ib, bone_count: m.palette.len(), hair: true, draws });
+            meshes.push(Mesh { vb, ib, bones: m.palette.clone(), bone_count: m.palette.len(), hair: true, draws });
         }
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("unit caster geometry validation: {e}")));
         }
-        Ok(KindGpu { meshes, body_meshes: casters.len(), palette_plan })
+        Ok(KindGpu { meshes, body_meshes: casters.len(), palette_plan, hair_palette_plan })
     }
 
-    fn bind_unit(shared: &Shared, gpu: &KindGpu, device: &wgpu::Device) -> Result<Unit> {
+    fn bind_unit(shared: &Shared, gpu: &KindGpu, device: &wgpu::Device, set: &crate::map_actor::ActorSet, body: &crate::map_actor::ActorGpu) -> Result<Unit> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let uniform = |label: &str, size: usize| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -458,25 +476,35 @@ impl Kind {
             })
         };
         let cb0 = uniform("unit caster VS CB0 (unit object rows)", 1536);
-        let palettes: Vec<wgpu::Buffer> = gpu
-            .palette_plan
+        let windows = body.pose_windows(set).filter(|w| w.len() == gpu.body_meshes && w.iter().zip(&gpu.meshes).all(|(w, m)| w.2 == m.bones.as_slice()));
+        let shared_body_pose = windows.is_some();
+        let active_plan = if shared_body_pose { &gpu.hair_palette_plan } else { &gpu.palette_plan };
+        let palettes: Vec<wgpu::Buffer> = active_plan
             .buffers
             .iter()
             .map(|b| uniform("unit caster CB2 palette", b.size))
             .collect();
         let mut vs = Vec::with_capacity(gpu.meshes.len());
-        let mut vs_cache: Vec<((usize, usize, bool), wgpu::BindGroup)> = Vec::new();
+        let mut vs_cache: Vec<((usize, u64, bool), wgpu::BindGroup)> = Vec::new();
         for (mi, m) in gpu.meshes.iter().enumerate() {
-            let (bi, base) = gpu.palette_plan.mesh_slots[mi];
-            let key = (bi, base, m.hair);
-            if let Some((_, existing)) = vs_cache.iter().find(|(k, _)| *k == key) {
+            let (buffer, offset, cache_key) = match windows.as_ref().and_then(|w| w.get(mi)) {
+                Some(&(buf, off, _)) => (buf, off, (usize::MAX, off, m.hair)),
+                None => {
+                    let slot_idx = if shared_body_pose { mi - gpu.body_meshes } else { mi };
+                    let (bi, base) = active_plan.mesh_slots[slot_idx];
+                    (&palettes[bi], base as u64, (bi, base as u64, m.hair))
+                }
+            };
+            if cache_key.0 != usize::MAX
+                && let Some((_, existing)) = vs_cache.iter().find(|(k, _)| *k == cache_key)
+            {
                 vs.push(existing.clone());
                 continue;
             }
             let (layouts, payload) = if m.hair { (&shared.ho.bind_group_layouts, &shared.hvs) } else { (&shared.bo.bind_group_layouts, &shared.bvs) };
             let palette_window = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &palettes[bi],
-                offset: base as u64,
+                buffer,
+                offset,
                 size: wgpu::BufferSize::new(crate::palette_pack::WINDOW as u64),
             });
             let mut entries = vec![];
@@ -492,13 +520,25 @@ impl Kind {
                 entries.push(wgpu::BindGroupEntry { binding: b.binding, resource });
             }
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("unit caster VS"), layout: &layouts[0], entries: &entries });
-            vs_cache.push((key, group.clone()));
+            if cache_key.0 != usize::MAX {
+                vs_cache.push((cache_key, group.clone()));
+            }
             vs.push(group);
         }
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
             return Err(bad(format!("unit caster bind validation: {e}")));
         }
-        Ok(Unit { cb0, palettes, vs, last_cb0: Box::new([0u8; 1536]), palette_state: PaletteState::default(), staged: 0 })
+        Ok(Unit {
+            cb0,
+            palettes,
+            body: body.pose_buffer().cloned(),
+            shared_body_pose,
+            vs,
+            last_cb0: Box::new([0u8; 1536]),
+            palette_state: PaletteState::default(),
+            staged: 0,
+            bundle: None,
+        })
     }
 
     /// Stages one unit's caster from the bank root 0 and the pose its body is staged with (`ahead` = that pose's
@@ -510,8 +550,8 @@ impl Kind {
         owner: &ps::PreciseOwner,
         root: &Path,
         label: &str,
-        casters: &[CasterMesh],
-        hair: &[HairMesh],
+        set: &crate::map_actor::ActorSet,
+        body: &crate::map_actor::ActorGpu,
         views: Option<&[(String, wgpu::TextureView)]>,
         unit: &mut Option<Unit>,
         root0: &[u8],
@@ -533,17 +573,17 @@ impl Kind {
         let Some(shared) = self.shared.clone() else { return };
         if self.gpu.is_none() {
             let Some(views) = views else { return };
-            if casters.is_empty() && hair.is_empty() {
+            if set.casters.is_empty() && set.hair.is_empty() {
                 return self.withhold(label, "the set has no caster meshes".into());
             }
-            match Self::bind_kind(&shared, owner.device(), casters, hair, views) {
+            match Self::bind_kind(&shared, owner.device(), &set.casters, &set.hair, views) {
                 Ok(g) => self.gpu = Some(g),
                 Err(e) => return self.withhold(label, format!("kind bind: {e}")),
             }
         }
-        if unit.is_none() {
+        if unit.as_ref().is_none_or(|u| u.body.as_ref() != body.pose_buffer()) {
             let Some(gpu) = self.gpu.as_ref() else { return };
-            match Self::bind_unit(&shared, gpu, owner.device()) {
+            match Self::bind_unit(&shared, gpu, owner.device(), set, body) {
                 Ok(u) => *unit = Some(u),
                 Err(e) => return self.withhold(label, format!("unit bind: {e}")),
             }
@@ -558,36 +598,60 @@ impl Kind {
     /// Adds the unit's palette set to `plan` (its next pose is packed off the frame thread, [`crate::palette_ahead`]).
     pub fn plan_palettes(&self, unit: &Unit, plan: &mut Plan) {
         if let (true, Some(gpu), Some(last)) = (self.note.is_empty(), &self.gpu, &unit.palette_state.last_skin) {
-            plan.add(Set::Caster, &gpu.palette_plan.buffers, Some(last));
+            let active = if unit.shared_body_pose { &gpu.hair_palette_plan } else { &gpu.palette_plan };
+            if !active.buffers.is_empty() {
+                plan.add(Set::Caster, &active.buffers, Some(last));
+            }
         }
     }
 
     /// Records one staged unit into the open slice-1 pass. `hidden(mesh)`: the unit's body does not show that caster
     /// mesh (selectable bodies). Writes the frame's cb3 (once per changed fit).
-    pub fn record_unit(&mut self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, fit: &secondary_shadows::Fit, unit: &Unit, hidden: &dyn Fn(usize) -> bool, last_pipe: &mut usize) -> usize {
+    pub fn record_unit(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, fit: &secondary_shadows::Fit, unit: &mut Unit, hidden: &dyn Fn(usize) -> bool) -> usize {
         let (Some(shared), Some(gpu)) = (self.shared.as_ref(), self.gpu.as_ref()) else { return 0 };
         shared.write_frame(queue, fit);
-        let mut n = 0;
-        for (mi, m) in gpu.meshes.iter().enumerate() {
-            if hidden(mi) {
-                continue;
-            }
-            pass.set_bind_group(0, &unit.vs[mi], &[]);
-            pass.set_vertex_buffer(0, m.vb.slice(..));
-            pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
-            for d in &m.draws {
-                if d.pipeline != *last_pipe {
-                    pass.set_pipeline(&shared.pipelines[d.pipeline]);
-                    *last_pipe = d.pipeline;
+        let mask: Vec<bool> = (0..gpu.meshes.len()).map(hidden).collect();
+        if unit.bundle.as_ref().is_none_or(|(_, _, prev)| *prev != mask) {
+            let mut enc = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some("unit caster slice-1 bundle"),
+                color_formats: &[],
+                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                    format: crate::map_shadows::SHADOW_FORMAT,
+                    depth_read_only: false,
+                    stencil_read_only: true,
+                }),
+                sample_count: 1,
+                multiview: None,
+            });
+            let mut n = 0;
+            let mut last_pipe = usize::MAX;
+            for (mi, m) in gpu.meshes.iter().enumerate() {
+                if mask[mi] {
+                    continue;
                 }
-                pass.set_bind_group(1, d.ps.as_ref().unwrap_or(&shared.body_ps), &[]);
-                pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
-                n += 1;
+                enc.set_bind_group(0, &unit.vs[mi], &[]);
+                enc.set_vertex_buffer(0, m.vb.slice(..));
+                enc.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
+                for d in &m.draws {
+                    if d.pipeline != last_pipe {
+                        enc.set_pipeline(&shared.pipelines[d.pipeline]);
+                        last_pipe = d.pipeline;
+                    }
+                    enc.set_bind_group(1, d.ps.as_ref().unwrap_or(&shared.body_ps), &[]);
+                    enc.draw_indexed(d.first..d.first + d.count, 0, 0..1);
+                    n += 1;
+                }
             }
+            let bundle = enc.finish(&wgpu::RenderBundleDescriptor { label: Some("unit caster slice-1 bundle") });
+            unit.bundle = Some((bundle, n, mask));
         }
-        self.drawn_last += n;
+        let Some((bundle, n, _)) = unit.bundle.as_ref() else { return 0 };
+        if *n > 0 {
+            pass.execute_bundles(std::iter::once(bundle));
+        }
+        self.drawn_last += *n;
         self.units_last += 1;
-        n
+        *n
     }
 
     /// Body caster meshes of the kind (the hair meshes follow them); None before the kind is bound.
@@ -740,17 +804,21 @@ fn write_palettes(
 /// and that write already had previous == current.
 fn write_unit(gpu: &KindGpu, u: &mut Unit, root0: &[u8], skin: &Skin, ahead: Option<&Packed>, up: &mut crate::upload::Writer<'_>) -> Result<()> {
     need(root0.len() >= 1536, "bank root 0 of 1536 bytes")?;
-    need(u.palettes.len() == gpu.palette_plan.buffers.len(), "unit caster palette buffers match plan")?;
+    let plan = if u.shared_body_pose { &gpu.hair_palette_plan } else { &gpu.palette_plan };
+    need(u.palettes.len() == plan.buffers.len(), "unit caster palette buffers match plan")?;
     if u.staged == 0 || u.last_cb0[..] != root0[..1536] {
         up.write(&u.cb0, 0, &root0[..1536]);
         u.last_cb0.copy_from_slice(&root0[..1536]);
     }
-    let buffers = &gpu.palette_plan.buffers;
+    if plan.buffers.is_empty() {
+        return Ok(());
+    }
+    let buffers = &plan.buffers;
     if ahead.is_some_and(|p| p.copy(up, Set::Caster, buffers, u.palette_state.last_skin.as_ref(), |bi| &u.palettes[bi])) {
         u.palette_state = PaletteState { last_skin: Some(skin.clone()), settled: false, packed: Vec::new() };
         return Ok(());
     }
-    write_palettes(&gpu.palette_plan, &mut u.palette_state, skin, |bi, offset, bytes| {
+    write_palettes(plan, &mut u.palette_state, skin, |bi, offset, bytes| {
         up.write(&u.palettes[bi], offset, bytes);
     })
 }
@@ -1360,6 +1428,19 @@ mod tests {
         let writes = collect_writes(|w| write_palettes(&plan, &mut state, &make_pose(bones, 4.0), w)).unwrap();
         assert_eq!(writes.len(), 2 * plan.buffers.iter().filter(|b| b.extent != 0).count());
         assert!(writes.chunks(2).all(|pair| pair[0].2 == pair[1].2 && pair[0].1 == 0 && pair[1].1 == crate::palette_pack::PREV as u64));
+    }
+
+    #[test]
+    fn merge_draws_coalesces_contiguous_matching_runs() {
+        let draws = vec![
+            Draw { first: 0, count: 6, pipeline: 0, ps: None },
+            Draw { first: 6, count: 12, pipeline: 0, ps: None },
+            Draw { first: 18, count: 6, pipeline: 1, ps: None },
+            Draw { first: 24, count: 6, pipeline: 1, ps: None },
+            Draw { first: 40, count: 6, pipeline: 1, ps: None },
+        ];
+        let merged: Vec<(u32, u32, usize)> = merge_draws(draws).into_iter().map(|d| (d.first, d.count, d.pipeline)).collect();
+        assert_eq!(merged, vec![(0, 18, 0), (18, 12, 1), (40, 6, 1)]);
     }
 
 }

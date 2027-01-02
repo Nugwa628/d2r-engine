@@ -6239,7 +6239,7 @@ impl Scene {
                             bench_scene_trace::shadow(&mut bench, "avatar_slice1", draws, &secondary.fit.slice.clip);
                         }
                         if let Some(c) = self.cows.as_mut() {
-                            let draws = c.record_slice1(&queue, &mut pass, slice_fit, self.args.shadows, &self.caster_pipe.pipeline);
+                            let draws = c.record_slice1(&device, &queue, &mut pass, slice_fit, self.args.shadows, &self.caster_pipe.pipeline);
                             units_slice1 += draws;
                             slice1_draws += draws;
                         }

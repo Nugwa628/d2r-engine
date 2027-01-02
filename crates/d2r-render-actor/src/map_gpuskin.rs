@@ -668,25 +668,41 @@ pub fn palette_rows(skin: &[[f32; 16]], palette: &[u32], out: &mut Vec<u8>) -> R
 
 /// Zero-alloc variant of [`palette_rows`] writing directly into `dst[..palette.len() * 48]`.
 fn palette_rows_into(skin: &[[f32; 16]], palette: &[u32], dst: &mut [u8]) -> Result<()> {
-    let mut at = 0usize;
-    for &bone in palette {
+    let mut finite = true;
+    for (&bone, dst) in palette.iter().zip(dst[..palette.len() * 48].chunks_exact_mut(48)) {
         let m = skin.get(bone as usize).ok_or_else(|| bad("gpuskin: palette bone outside the pose"))?;
-        for axis in 0..3 {
-            for row in 0..4 {
-                let v = m[row * 4 + axis];
-                need(v.is_finite(), "gpuskin: finite skin matrix")?;
-                dst[at..at + 4].copy_from_slice(&v.to_le_bytes());
-                at += 4;
-            }
+        let rows: [f32; 12] = std::array::from_fn(|i| m[i % 4 * 4 + i / 4]);
+        finite &= rows.iter().fold(true, |ok, v| ok & v.is_finite());
+        for (dst, v) in dst.chunks_exact_mut(4).zip(rows) {
+            dst.copy_from_slice(&v.to_le_bytes());
         }
     }
-    Ok(())
+    need(finite, "gpuskin: finite skin matrix")
 }
 
 impl ActorGpu {
     /// True for a unit bound by [`bind_unit`].
     pub fn is_skin4(&self) -> bool {
         !self.palettes.is_empty()
+    }
+    /// First GPU palette buffer posed by [`Self::write_palettes`]; `None` when CPU-skinned.
+    pub fn pose_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.palettes.first().map(|p| &p.0)
+    }
+    /// Per-mesh palette `(buffer, byte_offset, bones)` for `set` when GPU-skinned.
+    pub(crate) fn pose_windows<'a>(&'a self, set: &'a ActorSet) -> Option<Vec<(&'a wgpu::Buffer, u64, &'a [u32])>> {
+        let kind = set.skin4.get()?.as_ref().ok()?;
+        let buffers: Vec<&wgpu::Buffer> = self.palettes.iter().map(|p| &p.0).collect();
+        let first = *buffers.first()?;
+        if buffers.len() != kind.meshes.len() {
+            return None;
+        }
+        let at = |mesh: usize| match (&kind.pack, &kind.multipack) {
+            (Some(p), _) if buffers.iter().all(|b| *b == first) => p.bases[mesh],
+            (_, Some(p)) if p.mesh_slot.len() == buffers.len() => p.mesh_slot[mesh].1,
+            _ => 0,
+        };
+        Some(buffers.iter().zip(&kind.meshes).enumerate().map(|(i, (b, m))| (*b, at(i) as u64, &m.2[..])).collect())
     }
     /// Rewrites the used palette rows of every mesh for a new pose (current and previous = current).
     pub fn write_palettes(&self, w: &mut dyn crate::upload::Write, skin: &[[f32; 16]]) -> Result<()> {
